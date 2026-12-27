@@ -87,6 +87,12 @@ pub struct State {
     /// Where the pointer was last seen over a row since the window came up.
     pointer: Option<(f32, f32)> = .None
     listener: i32 = -1
+    /// What Windows' side has reported and the launcher has yet to act on, and how many reports
+    /// there have been.
+    events: u32 = 0
+    reports: u64 = 0
+    /// How many more turns to try to take the keyboard, which needs the window to be on screen.
+    grabs: u64 = 0
     icons: Map<str, ui.ImageId> = Map.new<str, ui.ImageId>()
 }
 
@@ -139,6 +145,7 @@ pub fn State.rebuild(mut s: State) needs { std.sys.Env, std.sys.Fs } {
             ("quit", "Quit", "exit close kill"),
             ("config", "Open Config", "settings toml preferences edit"),
             ("config_folder", "Open Config Folder", "directory"),
+            ("tray", "Toggle Tray Icon", "systray notification area"),
             ("startup", "Toggle Start at Login", "startup autostart boot signin"),
             ("add_source", "Add Source Folder", "index scan portable tools directory"),
             ("sources", "Manage Source Folders", "remove delete indexed directory folders"),
@@ -146,6 +153,7 @@ pub fn State.rebuild(mut s: State) needs { std.sys.Env, std.sys.Fs } {
             ("manage", "Sources & Commands", "extensions plugins manage enable disable toggle on off catalogue"),
             ("clear_history", "Clear Launch History", "frecency reset forget ranking"),
         ] {
+            if c.0 == "tray" && !(std.os.target() is .Windows) { continue }
             let item = Item { plugin: COMMANDS, payload: c.0.clone(), title: c.1.clone(), icon: "!apex", category: "Apex", subtitle: "Command" }
             s.catalogue.push(Entry { item, label: fold("Apex: ${c.1}"), alt: .Some(fold("Apex: ${c.1} ${c.2}")), listed: false })
         }
@@ -256,7 +264,7 @@ fn State.source_of(s: State, i: Item, folders: Vec<str>) -> str {
 /// Every source and its items, each marked on or off.
 fn State.fill_manage(mut s: State) {
     let folders: Vec<str> = []
-    for a in s.apps { if a.id.starts_with("/") && !folders.contains(a.dir) { folders.push(a.dir.clone()) } }
+    for a in s.apps { if is_path(a.id) && !a.dir.is_empty() && !folders.contains(a.dir) { folders.push(a.dir.clone()) } }
     let groups: Vec<str> = ["Apex Commands", "Quicklinks", "Scripts"]
     for f in folders { groups.push("Folder: ${base_name(f)}") }
     groups.push("Applications")
@@ -464,8 +472,9 @@ fn State.open_actions(mut s: State) {
     if item.plugin != SHELL { s.add_action("open", if script || item.plugin == COMMANDS { "Run" } else { "Open" }) }
     if script {
         s.add_action("run_terminal", "Run in Terminal")
-        s.add_action("run_as_admin", "Run as Administrator")
     }
+    // A Store app, whose id has a `!`, cannot be run as administrator.
+    if script || (std.os.target() is .Windows && item.plugin == SEARCH && !item.payload.contains("!")) { s.add_action("run_as_admin", "Run as Administrator") }
     if item.plugin == SEARCH || item.plugin == SCRIPTS { s.add_action("reveal", "Show in File Manager") }
     if item.plugin == LINKS && item.payload != CREATE {
         s.add_action("edit", "Edit Quicklink…")

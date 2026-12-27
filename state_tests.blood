@@ -18,7 +18,7 @@ link = 'https://docs.dev'
 """
 
 /// A state over a config in a folder of its own, with two programs.
-fn ready() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn ready() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     let _ = save(config_file(), CONFIG)
     let s = State {}
     s.load(false)
@@ -48,7 +48,7 @@ layer Scratch(move name: str): std.sys.Env needs { std.sys.Env } {
 }
 
 test "an exact alias outranks every fuzzy match and its row takes arguments" {
-    provide { std.sys.Host, Scratch("1") } {
+    provide { std.sys.Host, Native, Scratch("1") } {
         let s = ready()
         typed(mut s, "gh")
         assert s.rows[0].title == "Search GitHub" && s.rows[0].badge == "gh"
@@ -59,7 +59,7 @@ test "an exact alias outranks every fuzzy match and its row takes arguments" {
 }
 
 test "the default list puts history first and repeats nothing" {
-    provide { std.sys.Host, Scratch("2") } {
+    provide { std.sys.Host, Native, Scratch("2") } {
         let s = ready()
         s.history = Frecency {}
         s.history.record(LINKS, "docs", now_s())
@@ -71,7 +71,7 @@ test "the default list puts history first and repeats nothing" {
 }
 
 test "hiding persists, is undone, and never hides the way back" {
-    provide { std.sys.Host, Scratch("3") } {
+    provide { std.sys.Host, Native, Scratch("3") } {
         let s = ready()
         s.set_hidden(["search/firefox.desktop", "commands/hidden"], true)
         typed(mut s, "fire")
@@ -86,7 +86,7 @@ test "hiding persists, is undone, and never hides the way back" {
 }
 
 test "a quicklink edit keeps its key and a new one gets a free key" {
-    provide { std.sys.Host, Scratch("4") } {
+    provide { std.sys.Host, Native, Scratch("4") } {
         let s = ready()
         typed(mut s, "docs")
         s.act("edit")
@@ -98,7 +98,7 @@ test "a quicklink edit keeps its key and a new one gets a free key" {
 }
 
 test "deleting a quicklink takes its alias with it" {
-    provide { std.sys.Host, Scratch("5") } {
+    provide { std.sys.Host, Native, Scratch("5") } {
         let s = ready()
         typed(mut s, "gh")
         s.act("delete")
@@ -107,7 +107,7 @@ test "deleting a quicklink takes its alias with it" {
 }
 
 test "Esc steps back one level at a time" {
-    provide { std.sys.Host, Scratch("6") } {
+    provide { std.sys.Host, Native, Scratch("6") } {
         let s = ready()
         s.visible = true
         typed(mut s, "docs")
@@ -124,7 +124,7 @@ test "Esc steps back one level at a time" {
 }
 
 test "a missing required argument puts the caret there instead of opening" {
-    provide { std.sys.Host, Scratch("7") } {
+    provide { std.sys.Host, Native, Scratch("7") } {
         let s = ready()
         typed(mut s, "gh")
         s.update(.Enter)
@@ -133,7 +133,7 @@ test "a missing required argument puts the caret there instead of opening" {
 }
 
 test "a pointer resting where the window opens selects nothing until it moves" {
-    provide { std.sys.Host, Scratch("hover") } {
+    provide { std.sys.Host, Native, Scratch("hover") } {
         let s = ready()
         s.update(.Hover { row: 1, x: 5.0, y: 5.0 })
         s.update(.Hover { row: 1, x: 5.0, y: 5.0 })
@@ -144,7 +144,7 @@ test "a pointer resting where the window opens selects nothing until it moves" {
 }
 
 test "moving stops at the ends and keeps the selection in view" {
-    provide { std.sys.Host, Scratch("8") } {
+    provide { std.sys.Host, Native, Scratch("8") } {
         let s = ready()
         for i in 0..40 { s.apps.push(App { id: "a$i", name: "App $i" }) }
         s.rebuild()
@@ -159,7 +159,7 @@ test "moving stops at the ends and keeps the selection in view" {
 }
 
 test "saving goes through a symlink and never over an unreadable config" {
-    provide { std.sys.Host, Scratch("9") } {
+    provide { std.sys.Host, Native, Scratch("9") } {
         let s = ready()
         let real = "${config_dir()}/real.toml"
         std.sys.Fs.rename(config_file(), real)?

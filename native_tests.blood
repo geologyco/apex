@@ -1,0 +1,8 @@
+namespace apex
+
+test "a hotkey is read, or falls back to Ctrl+Esc as a whole" {
+    assert Config.parse("[hotkey]\nmodifiers = \"Ctrl+alt\" # x\nkey = f19").hotkey() == (3, 130)
+    assert Config.parse("[hotkey]\nmodifiers = \"none\"\nkey = \"a\"").hotkey() == (0, 65)
+    assert Config.parse("[hotkey]\nmodifiers = \"bogus\"\nkey = \"a\"").hotkey() == (2, 27)
+    assert Config.parse("").hotkey() == (2, 27)
+}

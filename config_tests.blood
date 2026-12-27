@@ -72,3 +72,10 @@ test "home and environment variables expand, and unset ones stay" {
         assert expand_env("%HOME%/a%b %NOPE_X%") == "${home()}/a%b %NOPE_X%"
     }
 }
+
+test "a new config on Windows has the Windows settings and none of the Linux ones" {
+    let c = Config.parse(windows_config())
+    assert c.sections == ["general", "hotkey", "appearance", "plugins"]
+    assert c.hotkey() == (2, 27) && c.flag("general", "tray_icon", false) && c.flag("general", "start_on_startup", false)
+    assert !windows_config().contains("Linux") && !windows_config().contains("linux") && !windows_config().contains("firefox")
+}

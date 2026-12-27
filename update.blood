@@ -22,13 +22,15 @@ pub enum Msg {
     /// Sent a moment after the focus went, since a keyboard being plugged in takes it for a blink.
     Unfocused
     Summon
+    /// The hotkey, the tray menu, or another apex; Windows only.
+    Reported
 }
 
 // ---- files ----
 
-priv fn config_dir() -> str needs { std.sys.Env } { "${std.sys.config_dir() ?? "."}/apex" }
-priv fn config_file() -> str needs { std.sys.Env } { "${config_dir()}/config.toml" }
-priv fn history_file() -> str needs { std.sys.Env } { "${std.sys.state_dir() ?? "."}/apex/frecency.tsv" }
+priv fn config_dir() -> str needs { std.sys.Env } { "${std.sys.config_dir() ?? "."}${sep()}apex" }
+priv fn config_file() -> str needs { std.sys.Env } { "${config_dir()}${sep()}config.toml" }
+priv fn history_file() -> str needs { std.sys.Env } { "${std.sys.state_dir() ?? "."}${sep()}apex${sep()}frecency.tsv" }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } }
 
@@ -44,13 +46,13 @@ priv fn save(path: str, text: str) -> bool needs { std.sys.Fs } {
 
 /// `.None` when there is a config that cannot be read, which must then never be written over.
 priv fn read_config() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !exists(config_file()) { return .Some(DEFAULT_CONFIG) }
+    if !exists(config_file()) { return .Some(default_config()) }
     let text = std.sys.Fs.read_text(config_file()) catch { _ => return .None }
     .Some(text)
 }
 
 /// Reads the config and, with `rescan`, the programs and scripts too.
-pub fn State.load(mut s: State, rescan: bool) needs { std.sys.Env, std.sys.Fs } {
+pub fn State.load(mut s: State, rescan: bool) needs { std.sys.Env, std.sys.Fs, Native } {
     match read_config() {
         .Some(text) => {
             if !exists(config_file()) { let _ = save(config_file(), text) }
@@ -67,7 +69,7 @@ pub fn State.load(mut s: State, rescan: bool) needs { std.sys.Env, std.sys.Fs } 
 }
 
 /// Applies `change` to the config as it is on disk now, so edits made by hand are kept.
-fn State.edit_config(mut s: State, rescan: bool, change: |str| -> str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.edit_config(mut s: State, rescan: bool, change: |str| -> str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     let .Some(text) = read_config() else {
         s.notice = "Cannot read config.toml, so nothing was changed"
         return
@@ -93,10 +95,11 @@ fn State.started(mut s: State, ok: bool) needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 /// Opens a filled-in link: with `open_with`, a program or an app's name, or the usual handler.
-fn State.open_link(s: State, target: str, open_with: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+fn State.open_link(s: State, target: str, open_with: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, Native } {
     let program = expand_path(open_with)
-    if program.is_empty() { return start(["xdg-open", target.clone()], "") }
-    if installed(program) { return start([program, target.clone()], "") }
+    if program.is_empty() { return open_target(target, false) }
+    // Windows finds a program by its registered name, so "chrome" is enough there.
+    if std.os.target() is .Windows || installed(program) { return start([program, target.clone()], "") }
     let want = std.text.lower(open_with)
     for a in s.apps {
         if std.text.lower(a.name).contains(want) {
@@ -108,7 +111,7 @@ fn State.open_link(s: State, target: str, open_with: str) -> bool needs { std.sy
     false
 }
 
-fn State.run_link(mut s: State, l: Link, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.run_link(mut s: State, l: Link, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     let t = Template.parse(l.link)
     let values = s.arg_values()
     if t.missing(values) {
@@ -128,7 +131,7 @@ fn State.run_link(mut s: State, l: Link, window: Option<Window>, admin: bool) ne
     s.started(ok)
 }
 
-fn State.run_item(mut s: State, item: Item, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.run_item(mut s: State, item: Item, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     if item.payload == CREATE {
         s.link_form("New Quicklink", "create", Link { slug: "", name: "", link: "" })
         return
@@ -147,23 +150,29 @@ fn State.run_item(mut s: State, item: Item, window: Option<Window>, admin: bool)
     }
     for a in s.apps.clone() {
         if a.id == item.payload {
+            if std.os.target() is .Windows { s.started(open_target(a.file, admin)); return }
             s.started(start(if a.terminal { in_terminal(a.argv) } else { a.argv.clone() }, a.dir))
             return
         }
     }
 }
 
-fn State.command(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.command(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     s.mode = .Search
     match id {
         "reload" => { s.load(true); let kept = s.notice.clone(); s.reset(); s.notice = kept }
         "restart" => { s.restart = true; s.quit = true }
         "quit" => s.quit = true
         "config" | "config_folder" => {
-            if start(["xdg-open", if id == "config" { config_file() } else { config_dir() }], "") { s.hide() }
+            if open_target(if id == "config" { config_file() } else { config_dir() }, false) { s.hide() }
             else { s.notice = "Could not open ${config_file()}" }
         }
         "startup" => s.toggle_startup()
+        "tray" => {
+            let on = !s.config.flag("general", "tray_icon", true)
+            s.edit_config(false) { t => with_key(t, "general", "tray_icon", if on { "true" } else { "false" }) }
+            if std.os.target() is .Windows { Native.tray(if on { 1 } else { 0 }) }
+        }
         "add_source" => s.open_form("Add Source Folder", "add_source", [("Folder", "")])
         "sources" => s.show_listing(.Sources)
         "hidden" => s.show_listing(.Hidden)
@@ -179,10 +188,12 @@ fn State.command(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, st
 }
 
 /// Flips `start_on_startup` and writes or removes the login entry to match.
-fn State.toggle_startup(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let on = !s.config.flag("general", "start_on_startup", false)
+fn State.toggle_startup(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
+    let on = !s.config.flag("general", "start_on_startup", std.os.target() is .Windows)
     let path = "${std.sys.config_dir() ?? "."}/autostart/apex.desktop"
-    if on {
+    if std.os.target() is .Windows {
+        Native.setup(if s.config.flag("general", "start_menu", true) { 1 } else { 0 }, if on { 1 } else { 0 })
+    } else if on {
         let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "apex" }
         if !save(path, "[Desktop Entry]\nType=Application\nName=Apex\nExec=\"$me\" daemon\n") {
             s.notice = "Could not write $path"
@@ -207,7 +218,7 @@ fn State.link_form(mut s: State, title: str, id: str, l: Link) {
 }
 
 /// Hides or restores `keys`. The two commands that lead back here are never hidden.
-fn State.set_hidden(mut s: State, keys: Vec<str>, hide: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.set_hidden(mut s: State, keys: Vec<str>, hide: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     s.mode = .Search
     s.edit_config(false) { t =>
         let out: Vec<str> = []
@@ -218,7 +229,7 @@ fn State.set_hidden(mut s: State, keys: Vec<str>, hide: bool) needs { std.sys.En
     }
 }
 
-fn State.act(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.act(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     if s.selected >= s.rows.len() { return }
     let item = s.rows[s.selected].clone()
     let key = item.key()
@@ -229,7 +240,7 @@ fn State.act(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sy
         "reveal" => {
             let file = item.payload.clone()
             for a in s.apps { if a.id == item.payload { file = a.file.clone() } }
-            if start(["xdg-open", folder_of(file)], "") { s.hide() } else { s.started(false) }
+            if reveal_file(file) { s.hide() } else { s.started(false) }
         }
         "set_alias" => s.open_form("Alias for ${item.title}", "alias", [("A short name to type", item.badge.clone())])
         "remove_alias" => {
@@ -258,7 +269,7 @@ fn State.act(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sy
     }
 }
 
-fn State.submit(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn State.submit(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     let v: Vec<str> = []
     for f in s.form { v.push(clean_value(f.value.value)) }
     let payload = if s.selected < s.rows.len() { s.rows[s.selected].payload.clone() } else { "" }
@@ -323,7 +334,7 @@ fn State.free_slug(s: State, name: str) -> str {
 
 // ---- messages ----
 
-pub fn State.update(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn State.update(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } {
     match move msg {
         .Edit { slot, change } => {
             s.notice = ""
@@ -405,6 +416,14 @@ pub fn State.update(mut s: State, move msg: Msg) needs { std.sys.Process, std.sy
             s.pointer = .None
             s.search()
         }
+        .Reported => {
+            let events = s.events
+            s.events = 0
+            if events & 1 != 0 { s.update(.Summon) }
+            if events & 2 != 0 { s.command("reload") }
+            if events & 4 != 0 { s.command("config") }
+            if events & 8 != 0 { s.quit = true }
+        }
     }
 }
 
@@ -419,11 +438,12 @@ fn State.tab(mut s: State, back: bool) {
 }
 
 /// `[appearance] theme`, else the desktop's own setting.
-pub fn prefers_dark(c: Config) -> bool needs { std.sys.Process } {
+pub fn prefers_dark(c: Config) -> bool needs { std.sys.Process, Native } {
     match std.text.lower(c.string("appearance", "theme") ?? "") {
         "dark" => true
         "light" => false
         _ => {
+            if std.os.target() is .Windows { return Native.light_theme() == 0 }
             let cmd = std.sys.command("gsettings")
             cmd.args = ["get", "org.gnome.desktop.interface", "color-scheme"]
             let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return true }

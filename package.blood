@@ -8,4 +8,14 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "svg", source: .Blood }
     ]
+    ffi: Ffi {
+        symbols: ["apex_win_*"]
+        windows: Link {
+            c_sources: ["win/apex_win.c"]
+            c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["shell32", "ole32", "oleaut32", "user32", "gdi32", "advapi32", "uuid"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows { icon: "assets/apex.ico", product: "Apex", description: "Apex launcher" }
 }

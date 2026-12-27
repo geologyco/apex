@@ -27,7 +27,7 @@ pub fn folder_of(path: str) -> str {
     if n <= 1 { path[0..n].clone() } else { path[0..n - 1].clone() }
 }
 
-priv fn extension(path: str) -> str {
+fn extension(path: str) -> str {
     let name = base_name(path)
     let dot = name.rfind(".") catch { NotFound {} => return "" }
     if dot == 0 { "" } else { std.text.lower(name[dot + 1..name.len()]) }
@@ -46,6 +46,7 @@ priv fn interpreter(path: str) -> str {
         "sh" => "bash"
         "py" | "pyw" => "python3"
         "ps1" => "pwsh"
+        "bat" | "cmd" => if std.os.target() is .Windows { "cmd" } else { "" }
         _ => ""
     }
 }
@@ -58,8 +59,10 @@ priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Starts `argv` in `dir` (empty for home) with no input. `setsid -f` hands it to init, so it
 /// outlives apex and never lingers as a zombie of ours.
-pub fn start(argv: Vec<str>, dir: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if argv.is_empty() || !installed(argv[0]) { return false }
+pub fn start(argv: Vec<str>, dir: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, Native } {
+    if argv.is_empty() { return false }
+    if std.os.target() is .Windows { return Native.start(argv[0], win_args(argv[1..argv.len()].to_vec()), dir, 0, 0) == 1 }
+    if !installed(argv[0]) { return false }
     let cmd = std.sys.command("setsid")
     cmd.args.push("-f")
     for a in argv { cmd.args.push(a.clone()) }
@@ -111,11 +114,31 @@ pub fn script_command(path: str, args: Vec<str>, window: Window, admin: bool) ->
 }
 
 /// Runs a script from its own folder.
-pub fn run_script(path: str, args: Vec<str>, window: Window, admin: bool) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+pub fn run_script(path: str, args: Vec<str>, window: Window, admin: bool) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, Native } {
+    if std.os.target() is .Windows {
+        // With nothing here to run it, it opens the way double-clicking it would.
+        let .Some(program) = win_interpreter(path, window) else { return open_target(path, admin) }
+        let c = win_script(program, path, args, window)
+        return Native.start(c.program, c.args, folder_of(path), if window is .Hidden { 1 } else { 0 }, if admin { 1 } else { 0 }) == 1
+    }
     start(script_command(path, args, window, admin), folder_of(path))
 }
 
-/// Opens a link or file with `program`, or with whatever handles it.
-pub fn open_link(target: str, program: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    start([if program.is_empty() { "xdg-open" } else { program.clone() }, target.clone()], "")
+/// Opens a link, file or folder with whatever handles it. `admin` is for programs on Windows.
+pub fn open_target(target: str, admin: bool) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, Native } {
+    if !(std.os.target() is .Windows) { return start(["xdg-open", target.clone()], "") }
+    if admin { Native.start(target, "", "", 0, 1) == 1 } else { Native.open(target) == 1 }
+}
+
+/// Shows where a program or script is.
+pub fn reveal_file(file: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, Native } {
+    if !(std.os.target() is .Windows) { return open_target(folder_of(file), false) }
+    if !is_path(file) { return open_target("shell:AppsFolder", false) }
+    // Explorer reads its own command line, and takes the quotes only here.
+    Native.start("explorer.exe", "/select,\"$file\"", "", 0, 0) == 1
+}
+
+/// Whether an id is a full path rather than a `.desktop` id or a Windows app id.
+pub fn is_path(id: str) -> bool {
+    if std.os.target() is .Windows { id.starts_with("\\\\") || (id.len() > 2 && id.byte(1) == ':' && id.byte(2) == '\\') } else { id.starts_with("/") }
 }

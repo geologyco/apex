@@ -10,7 +10,7 @@ const QUICKLINKS: str = "quicklinks"
 
 pub const DEFAULT_CONFIG: str = """
 # Apex configuration. "Apex: Reload" picks up changes to everything but
-# [general], [appearance] and [plugins], which need "Apex: Restart".
+# [general] and [hotkey], which need "Apex: Restart".
 
 [general]
 # Start apex when you log in. On Linux this writes ~/.config/autostart/apex.desktop;
@@ -50,6 +50,35 @@ commands = true
 #
 #   [scripts]
 #   1 = '~/dotfiles/linux/scripts/apex'
+"""
+
+/// The config a new user gets, as it reads on this system.
+pub fn default_config() -> str { if std.os.target() is .Windows { windows_config() } else { DEFAULT_CONFIG } }
+
+fn windows_config() -> str {
+    let (from, to) = (DEFAULT_CONFIG.find("# Start apex when") ?? 0, DEFAULT_CONFIG.find("[appearance]") ?? 0)
+    "${DEFAULT_CONFIG[0..from]}$WINDOWS_GENERAL${DEFAULT_CONFIG[to..DEFAULT_CONFIG.len()]}"
+        .replace("(.sh, .py or .ps1)", "(.ps1, .bat, .cmd, .sh or .py)")
+        .replace("'firefox' ", "'chrome'  ")
+        .replace("'~/Applications'", "'D:\\PortableApps'")
+        .replace("'~/dotfiles/linux/scripts/apex'", "'~\\dotfiles\\windows\\scripts\\apex'")
+}
+
+const WINDOWS_GENERAL: str = """
+# Keep an Apex entry in the Start menu.
+start_menu = true
+# Start apex when you sign in, as administrator and without a prompt.
+start_on_startup = true
+# Show a tray icon: right-click it for Open, Reload, Open Config and Quit.
+tray_icon = true
+
+[hotkey]
+# ctrl, alt, shift and win joined with +, or "none".
+modifiers = "ctrl"
+# a-z, 0-9, f1-f24, space, escape, tab, enter or grave.
+key = "escape"
+
+
 """
 
 priv struct Row { section: str, key: str, value: str }

@@ -1,0 +1,86 @@
+/// What apex asks of Windows through `win/apex_win.c`. Elsewhere these do nothing.
+namespace apex
+
+pub extern service Native {
+    @target(os = "windows")
+    fn summon_running() -> i32 = "apex_win_summon_running"
+    @target(os = "windows")
+    fn begin(mods: u32, key: u32, tray: u32) -> i32 = "apex_win_begin"
+    @target(os = "windows")
+    fn end() = "apex_win_end"
+    @target(os = "windows")
+    fn tray(on: u32) = "apex_win_tray"
+    @target(os = "windows")
+    fn events() -> u32 = "apex_win_events"
+    @target(os = "windows")
+    fn place() = "apex_win_place"
+    @target(os = "windows")
+    fn focus() -> i32 = "apex_win_focus"
+    @target(os = "windows")
+    fn light_theme() -> i32 = "apex_win_light_theme"
+    @target(os = "windows")
+    fn start(file: [u8], args: [u8], dir: [u8], hidden: u32, admin: u32) -> i32 = "apex_win_start"
+    @target(os = "windows")
+    fn open(target: [u8]) -> i32 = "apex_win_open"
+    @target(os = "windows")
+    fn elevate(args: [u8]) -> i32 = "apex_win_elevate"
+    @target(os = "windows")
+    fn apps(mut out: [u8]) -> u64 = "apex_win_apps"
+    @target(os = "windows")
+    fn icon(name: [u8], side: u32, mut out: [u8]) -> i32 = "apex_win_icon"
+    @target(os = "windows")
+    fn setup(start_menu: u32, at_logon: u32) = "apex_win_setup"
+}
+
+/// Folders and files are named with this between them.
+pub fn sep() -> str { if std.os.target() is .Windows { "\\" } else { "/" } }
+
+priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+// ---- the hotkey, as `[hotkey]` writes it ----
+
+/// `ctrl+alt` as Windows' modifier bits; "none" is no modifier.
+priv fn hotkey_mods(text: str) -> Option<u32> {
+    let bits: u32 = 0
+    if text.trim() == "none" { return .Some(0) }
+    for part in std.text.lower(text).split("+") {
+        bits = bits | match part.trim() {
+            "alt" => 1
+            "ctrl" | "control" => 2
+            "shift" => 4
+            "win" | "super" => 8
+            _ => return .None
+        }
+    }
+    .Some(bits)
+}
+
+/// A key's name as Windows' virtual key code.
+priv fn hotkey_key(text: str) -> Option<u32> {
+    let k = std.text.lower(text.trim())
+    if k.len() == 1 {
+        let c = k.byte(0)
+        if c >= 'a' && c <= 'z' { return .Some(c.to_u32() - 32) }
+        if c >= '0' && c <= '9' { return .Some(c.to_u32()) }
+    }
+    if k.len() > 1 && k.byte(0) == 'f' {
+        let n = std.num.parse_u64(k[1..k.len()]) catch { _ => 0 }
+        if n >= 1 && n <= 24 { return .Some(111 + n.to_u32()) }
+    }
+    match k {
+        "space" => .Some(32)
+        "escape" | "esc" => .Some(27)
+        "tab" => .Some(9)
+        "enter" | "return" => .Some(13)
+        "grave" | "backtick" | "`" => .Some(192)
+        _ => .None
+    }
+}
+
+/// The configured modifiers and key, or Ctrl+Esc when either is missing or unreadable.
+pub fn Config.hotkey(c: Config) -> (u32, u32) {
+    if hotkey_mods(c.string("hotkey", "modifiers") ?? "?") is .Some(m) {
+        if hotkey_key(c.string("hotkey", "key") ?? "") is .Some(k) { return (m, k) }
+    }
+    (2, 27)
+}

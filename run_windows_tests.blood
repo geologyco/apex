@@ -1,0 +1,22 @@
+namespace apex
+
+test "arguments survive the C runtime's rules" {
+    assert win_quote("a b") == "\"a b\""
+    assert win_quote("C:\\dir\\") == "\"C:\\dir\\\\\""
+    assert win_quote("say \"hi\"") == "\"say \\\"hi\\\"\""
+    assert win_quote("x\\\"") == "\"x\\\\\\\"\""
+    assert win_quote("") == "\"\""
+}
+
+test "nothing typed reaches cmd as more than a word" {
+    assert cmd_quote("%PATH% & del \"x\"") == "\"%%cd:~,%PATH%%cd:~,% & del \"\"x\"\"\""
+    assert cmd_quote("a\nb") == "\"a b\""
+}
+
+test "each kind of script gets its own command line" {
+    let ps = win_script("pwsh.exe", "C:\\s\\a.ps1", ["x y"], .Keep)
+    assert ps.program == "pwsh.exe" && ps.args == "-NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File \"C:\\s\\a.ps1\" \"x y\""
+    assert win_script("cmd.exe", "C:\\s\\a.bat", ["1"], .Hidden).args == "/e:ON /v:OFF /d /s /c \"\"C:\\s\\a.bat\" \"1\" <NUL\""
+    assert win_script("bash.exe", "C:\\s\\a.sh", [], .Hidden).args == "-c \"exec bash \\\"$$0\\\" \\\"$$@\\\" </dev/null\" \"C:/s/a.sh\""
+    assert win_script("py.exe", "a.py", [], .Keep).args == "-i \"a.py\""
+}

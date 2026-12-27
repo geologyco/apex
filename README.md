@@ -4,72 +4,69 @@
 
 # Apex
 
-Ultra-fast, ultra-lightweight launcher for Windows. Raycast, but native.
+A keyboard launcher for Linux and Windows, in the style of Raycast. Written in
+[Blood](https://github.com/anomalyco/blood).
 
-- Pure Win32 + Direct2D. No Electron, no webview, no runtime.
-- Single small binary. Minimal RAM. Instant startup.
-- One dependency: the `windows` crate.
+Fuzzy search over your apps with icons, ranked by what you use; quicklinks
+with arguments; scripts; aliases; and an actions panel behind `Ctrl+K`.
+
+The Rust version, for Windows only, is on the `rust` branch and is what
+`cargo install apex-launcher` installs.
 
 ## Status
 
-`v0.6.6`, pre-release. Working today: global hotkey (runs elevated so it works
-over admin windows), fuzzy app search with icons (desktop + Store apps),
-frecency ranking, quicklinks, apex commands, a tray icon, aliases, an actions
-panel, and a live acrylic backdrop. See [ROADMAP.md](ROADMAP.md) for
-what's shipped and what's next.
+Linux works on Wayland compositors with layer shell, such as Hyprland and
+Sway. The Windows version is new: it has run under Wine, but not yet on a real
+Windows PC. Blood itself is still pre-release. It uses about 130 MB of memory,
+of which about 20 MB is its own; the rest is mostly the graphics driver.
 
-## Install
+## Install on Linux
 
-```powershell
-cargo install apex-launcher
+Needs Blood, `clang`, `lld` and `wgpu-native`. On Arch, build the last from
+`packaging/wgpu-native.PKGBUILD`, which is the AUR's with one line changed so
+that it reserves far less memory:
+
+```sh
+mkdir /tmp/wgpu && cp packaging/wgpu-native.PKGBUILD /tmp/wgpu/PKGBUILD
+(cd /tmp/wgpu && makepkg -si)
+blood build
+install -Dm755 apex ~/.local/bin/apex
 ```
 
-The crate is `apex-launcher` because `apex` was taken; the binary is `apex`.
-For the latest commit rather than the last release:
+An AUR helper would replace it with the unchanged package on the next update;
+add `wgpu-native` to `IgnorePkg` in `/etc/pacman.conf` to keep it.
 
-```powershell
-cargo install --git https://github.com/shivajreddy/apex
+`apex daemon` starts it hidden; `apex` shows or hides it. In Hyprland's
+`hyprland.lua`, with blur behind the window:
+
+```lua
+hl.on("hyprland.start", function() hl.exec_cmd("apex daemon") end)
+hl.bind("ALT + Space", hl.dsp.exec_cmd("apex"))
+hl.layer_rule({ match = { namespace = "^apex$" }, blur = true, ignore_alpha = 0.1, no_anim = true })
 ```
 
-### From source
+## Install on Windows
+
+Needs Windows 10 or 11, [Blood](https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md#install-it),
+LLVM (`winget install LLVM.LLVM`), and Visual Studio Build Tools with the C++
+workload. In this folder:
 
 ```powershell
-cargo build --release
-
-New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Programs\Apex" -Force
-Copy-Item .\target\release\apex.exe "$env:LOCALAPPDATA\Programs\Apex\apex.exe" -Force
-Start-Process "$env:LOCALAPPDATA\Programs\Apex\apex.exe"
-```
-
-Install somewhere stable rather than running from `target\release\`: `cargo
-clean` wipes that directory, and a running apex holds a lock on its own exe
-that makes the next build fail.
-
-Running apex is what installs it. `setup::ensure` runs on every launch and
-registers, idempotently, from the `[general]` flags:
-
-| Flag | Effect |
-|---|---|
-| `start_menu` | Start menu shortcut, pointing at the running exe |
-| `start_on_startup` | elevated logon task (`Apex Elevated Logon`) |
-
-Both point at wherever the exe currently is, and both are removed on the next
-launch if you set the flag to `false`.
-
-### Upgrade
-
-```powershell
-cargo build --release
+blood build -o apex.exe
 Get-Process apex -ErrorAction SilentlyContinue | Stop-Process -Force
-Copy-Item .\target\release\apex.exe "$env:LOCALAPPDATA\Programs\Apex\apex.exe" -Force
+New-Item -ItemType Directory "$env:LOCALAPPDATA\Programs\Apex" -Force
+Copy-Item apex.exe "$env:LOCALAPPDATA\Programs\Apex\apex.exe" -Force
 Start-Process "$env:LOCALAPPDATA\Programs\Apex\apex.exe"
 ```
+
+Each start makes the Start menu entry and the sign-in task match the config,
+pointing at wherever `apex.exe` is.
 
 ## Usage
 
 | Key | |
 |---|---|
-| `Ctrl+Esc` | toggle the launcher (configurable) |
+| `Ctrl+Esc` | toggle the launcher, on Windows (configurable) |
 | `Esc` | dismiss; in a quicklink's argument field, back to the query |
 | `↑` `↓` | move selection |
 | `Enter` | open |
@@ -89,7 +86,7 @@ under `Commands`. The list scrolls, so the window stays the same height
 whether you have ten entries or three hundred. `Suggestions` is omitted
 entirely until you have launched something.
 
-Note: `Ctrl+Esc` normally opens the Start menu. Apex claims it with a
+On Windows, `Ctrl+Esc` normally opens the Start menu. Apex claims it with a
 low-level keyboard hook, on its own thread so a busy moment never makes it
 miss the chord - before the shell sees it, so it wins even over reserved
 combos (the Win key still opens Start).
@@ -108,10 +105,6 @@ key = "space"
 
 Tiling window managers also try to manage the popup. Tell yours to leave it
 alone - in GlazeWM, a `window_rules` `ignore` on `window_process: 'apex'`.
-
-If the Start menu is open when you summon apex, apex closes it first: Start
-sits in a shell layer above every other window and would otherwise cover the
-launcher.
 
 ### Aliases
 
@@ -173,12 +166,12 @@ and typing `flush` finds it. Apex runs each with the program that runs that
 kind of script - not whatever its file type opens, which for a `.ps1` is
 usually an editor:
 
-| Script | Runs with |
-|---|---|
-| `.ps1` | PowerShell 7 (`pwsh`), else Windows PowerShell |
-| `.bat` `.cmd` | `cmd` |
-| `.sh` | Git Bash - never WSL's `bash` |
-| `.py` `.pyw` | the Python launcher (`py`), else `python` |
+| Script | On Windows | On Linux |
+|---|---|---|
+| `.ps1` | PowerShell 7 (`pwsh`), else Windows PowerShell | `pwsh` |
+| `.bat` `.cmd` | `cmd` | |
+| `.sh` | Git Bash - never WSL's `bash` | `bash` |
+| `.py` `.pyw` | the Python launcher (`py`), else `python` | `python3` |
 
 The folders are the `[scripts]` list:
 
@@ -189,7 +182,7 @@ The folders are the `[scripts]` list:
 ```
 
 With no `[scripts]` section at all, apex looks in
-`~\dotfiles\windows\scripts\apex`, so every machine that shares a dotfiles
+`~\dotfiles\windows\scripts\apex`, or `~/dotfiles/linux/scripts/apex`, so every machine that shares a dotfiles
 repo gets its scripts with no config. Listing folders replaces that default,
 so include it to keep it; an empty `[scripts]` means no folders. A folder a
 machine does not have is skipped without complaint, so one list can serve
@@ -203,7 +196,7 @@ A script runs from its own folder, as you rather than as administrator
 runs in the background, with its input closed, so one that stops to ask for
 something ends rather than waiting unseen. `Ctrl+K` > **Run in Terminal**
 runs it once in a terminal instead, to see its output, or why it failed;
-**Open in Explorer** shows where it lives. PowerShell runs scripts with
+**Show in File Manager** shows where it lives. PowerShell runs scripts with
 `-ExecutionPolicy Bypass`, as a shortcut to them would: choosing to run one
 is the decision the policy exists to ask for.
 
@@ -249,7 +242,7 @@ same switch as hiding: an entry that is off never appears in results.
 
 Portable apps and loose scripts never get a Start Menu entry, so apex cannot
 see them by default. `Apex: Add Source Folder` takes a folder and indexes
-what is in it - `.exe` and `.lnk` files, and the scripts apex runs (`.ps1`,
+what is in it - `.exe` and `.lnk` files, or on Linux anything executable, and the scripts apex runs (`.ps1`,
 `.bat`, `.cmd`, `.sh`, `.py`, `.pyw`) - one level deep. A script there runs
 as one in a quicklink does, with no window; `Ctrl+K` > **Run in Terminal**
 shows one. `Apex: Manage Source Folders` lists what you have added, with
@@ -272,11 +265,11 @@ hidden synonyms (`startup` finds Toggle Start at Login, `exit` finds Quit).
 | Command | |
 |---|---|
 | `Apex: Reload` | re-read apps, quicklinks, scripts, aliases and config from disk |
-| `Apex: Restart` | relaunch, the only way to apply `[hotkey]` / `[general]` |
+| `Apex: Restart` | relaunch, the way to apply `[hotkey]` / `[general]` |
 | `Apex: Quit` | exit |
 | `Apex: Open Config` | open `config.toml` in your editor |
-| `Apex: Open Config Folder` | reveal `%APPDATA%\apex` |
-| `Apex: Toggle Tray Icon` | show/hide the tray icon, and remember the choice |
+| `Apex: Open Config Folder` | open the folder that holds it |
+| `Apex: Toggle Tray Icon` | show or hide the tray icon (Windows) |
 | `Apex: Toggle Start at Login` | flip `start_on_startup` and apply it now |
 | `Apex: Clear Launch History` | reset frecency ranking |
 | `Apex: Add Source Folder` | index an extra folder of apps and scripts |
@@ -289,58 +282,43 @@ and reloading is enough. `[general]` and `[hotkey]` still need a restart.
 
 ## Configuration
 
-`%APPDATA%\apex\config.toml` - auto-created with commented defaults on first
-run. Symlink it into your dotfiles if that's how you roll.
+`~/.config/apex/config.toml`, or `%APPDATA%\apex\config.toml` on Windows. It is
+created with comments on first run, and may be a symlink into your dotfiles.
 
 ```toml
 [general]
-start_menu = true        # Start menu entry, refreshed each launch
-start_on_startup = true  # run Apex at sign-in (elevated logon task)
-tray_icon = true         # tray icon: Open / Reload / Open Config / Quit
+start_on_startup = true  # start at login
+start_menu = true        # Windows: a Start menu entry
+tray_icon = true         # Windows: a tray icon
 
 [appearance]
-backdrop = "acrylic"     # blur what's behind the window; "none" for solid
-theme = "system"         # follow Windows' light/dark setting; or "dark", "light"
-opacity = 0.5            # tint over the blur: 0.0 clear .. 1.0 solid
-animation = true         # fade in on summon; false shows it instantly
+theme = "system"         # or "dark", "light"
+opacity = 0.5            # the window's background: 0.0 clear .. 1.0 solid
 
-[hotkey]
+[hotkey]                 # Windows; on Linux bind a key to `apex`
 modifiers = "ctrl"       # ctrl, alt, shift, win, joined with '+'; or "none"
 key = "escape"           # a-z, 0-9, f1-f24, space, escape, tab, grave, enter
 
 [plugins]
-search = true            # disabled plugins are never constructed: zero cost
+search = true
 quicklinks = true
 scripts = true
 commands = true
 ```
 
-The frosted background is Windows 11's own system backdrop
-(`DWMWA_SYSTEMBACKDROP_TYPE`, the same material Flow Launcher and PowerToys
-use), composited live by DWM behind an ordinary window: a video, a window
-change or a workspace switch behind apex blurs through as it happens, and it
-is there on the very first frame of every summon. `opacity` is the tint apex
-paints over it. On Windows before 22H2 (22621) apex falls back to the older
-blur-behind; with "Transparency effects" off, Windows draws it as a flat tint.
+On Linux `start_on_startup` writes `~/.config/autostart/apex.desktop`. Hyprland
+does not read that folder, so start `apex daemon` from its own config.
 
 Apex only ever rewrites the sections it owns - `[aliases]`, `[quicklinks.*]`,
 `[sources]`, `[hidden]`, and single `[general]` keys - by line surgery. Every
 other section, and every comment, is preserved byte-for-byte.
 
-Launch history is *not* kept here. It lives in
-`%LOCALAPPDATA%\apex\frecency.tsv`, because it rewrites on every launch and is
-machine-local - the config file is yours, and often lives in a git repo.
+Launch history is kept apart, in `~/.local/state/apex/frecency.tsv` or
+`%LOCALAPPDATA%\apex\frecency.tsv`, because it changes on every launch.
 
-The application index lives beside it, as `index.bin`. A helper process
-(`apex --index`, the same exe) enumerates installed apps and extracts their
-icons, writes the file, and exits, so the shell's enumeration and imaging
-libraries never load into the launcher itself. Apex reads the last index at
-startup and refreshes it in the background; `Apex: Reload` refreshes it on
-demand. It is safe to delete.
+## Runs as administrator on Windows
 
-## Runs as administrator
-
-Apex requires administrator (its manifest asks for it). This is deliberate:
+Apex asks for administrator rights when it starts. If you say no it runs without. This is deliberate:
 the global hotkey is a low-level keyboard hook, and while an **elevated**
 window (Task Manager, an installer, regedit) has focus, Windows UIPI hides
 keyboard input from a medium-integrity process - so a non-elevated apex simply
@@ -350,8 +328,7 @@ works everywhere.
 - **First launch prompts for UAC.** After that, start-at-login uses a
   scheduled task with highest privileges (`Apex Elevated Logon`), so apex
   starts elevated at sign-in with no prompt. `start_on_startup = false`
-  removes the task. (The `HKCU` Run key can't launch an elevation-required
-  exe, so it is no longer used.)
+  removes the task.
 - **Apps you launch still run unelevated.** An elevated process would
   otherwise start everything as administrator - Windows never consults the
   target's manifest. So apex hands each launch to Explorer, which forwards it

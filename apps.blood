@@ -159,27 +159,44 @@ priv fn scan_applications(dir: str, prefix: str, desktop: str, mut seen: Set<str
 /// The programs and scripts directly inside a source folder.
 priv fn scan_source(dir: str, mut out: Vec<App>) needs { std.sys.Env, std.sys.Fs } {
     for e in entries(dir) {
-        let path = "$dir/${e.name}"
+        let path = "$dir${sep()}${e.name}"
         if e.hidden { continue }
         let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
-        if !(st.kind is .File) || !(is_script(path) || (st.mode & 73) != 0) { continue }
-        out.push(App { id: path.clone(), name: stem(path), file: path.clone(), icon: if is_script(path) { "!script" } else { "" }, argv: [path.clone()], dir: dir.clone() })
+        let program = if std.os.target() is .Windows { extension(path) == "exe" || extension(path) == "lnk" } else { (st.mode & 73) != 0 }
+        if !(st.kind is .File) || !(is_script(path) || program) { continue }
+        out.push(App { id: path.clone(), name: stem(path), file: path.clone(), icon: if is_script(path) { "!script" } else if std.os.target() is .Windows { path.clone() } else { "" }, argv: [path.clone()], dir: dir.clone() })
+    }
+}
+
+/// Adds the programs in Windows' Start menu. `file` is what opens one: its path, or its name in
+/// the shell's folder of apps.
+priv fn scan_start_menu(mut out: Vec<App>) needs { Native } {
+    let buf: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let n = Native.apps(mut buf)
+    let text = std.bytes.to_str(buf[0..n]) ?? ""
+    for line in text.lines() {
+        let p = std.text.split_once(line, "\t") catch { NotFound {} => continue }
+        let id = p.before.clone()
+        let file = if is_path(id) { id.clone() } else { "shell:AppsFolder\\$id" }
+        out.push(App { id, name: p.after.clone(), icon: file.clone(), file })
     }
 }
 
 /// Every program, sorted by name.
-pub fn scan_apps(sources: Vec<str>) -> Vec<App> needs { std.sys.Env, std.sys.Fs } {
+pub fn scan_apps(sources: Vec<str>) -> Vec<App> needs { std.sys.Env, std.sys.Fs, Native } {
     let out: Vec<App> = []
     let seen = Set.new<str>()
-    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
-    for d in data_dirs() { scan_applications("$d/applications", "", desktop, mut seen, mut out) }
+    if std.os.target() is .Windows { scan_start_menu(mut out) } else {
+        let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+        for d in data_dirs() { scan_applications("$d/applications", "", desktop, mut seen, mut out) }
+    }
     for s in sources { scan_source(trim_slash(expand_path(s)), mut out) }
     out.sort_by({ a, b => by_name(a.name, b.name) })
     out
 }
 
 pub fn trim_slash(path: str) -> str {
-    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if path.len() > 1 && path.ends_with(sep()) { path[0..path.len() - 1].clone() } else { path.clone() }
 }
 
 pub fn by_name(a: str, b: str) -> Ordering {
@@ -194,7 +211,7 @@ pub fn scan_scripts(folders: Vec<str>) -> Vec<App> needs { std.sys.Env, std.sys.
     for f in folders {
         let dir = trim_slash(expand_path(f))
         for e in entries(dir) {
-            let path = "$dir/${e.name}"
+            let path = "$dir${sep()}${e.name}"
             if !is_script(path) || is_dir(path) || out.any({ a => a.id == path }) { continue }
             out.push(App { id: path.clone(), name: stem(path), file: path.clone() })
         }
@@ -248,7 +265,12 @@ priv fn drawn_icon(name: str) -> str {
 }
 
 /// The pixels for an icon name, `ICON_PX` square; the plain drawn one when it cannot be read.
-pub fn load_icon(name: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+pub fn load_icon(name: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, Native } {
+    if std.os.target() is .Windows && !name.starts_with("!") {
+        let px: Vec<u8> = Vec.filled((ICON_PX * ICON_PX * 4).to_u64(), 0u8)
+        if Native.icon(name, ICON_PX, mut px) == 1 { return px }
+        return decode_icon(std.bytes.of_str(drawn_icon("")), true)
+    }
     let path = icon_path(name)
     if !path.is_empty() {
         let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }

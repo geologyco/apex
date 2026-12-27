@@ -16,7 +16,7 @@ fn summon_running() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix } {
 }
 
 /// Uploads the icons of the rows in view that have not been shown before.
-fn load_icons(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+fn load_icons(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Env, std.sys.Fs, ui.WindowHost, Native } {
     if !r.is_open(.Main) { return }
     let (first, end, _) = in_view(s)
     let fresh = false
@@ -36,20 +36,39 @@ fn load_icons(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Env,
     }
 }
 
+/// Claims being the one apex running. What a second one connects to is the socket here, and on
+/// Windows a window that `Native` keeps.
+fn claim(c: Config) -> Option<Option<std.os.Fd>> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, Native } {
+    if std.os.target() is .Windows {
+        let (mods, key) = c.hotkey()
+        let _ = Native.begin(mods, key, if c.flag("general", "tray_icon", true) { 1 } else { 0 })
+        Native.setup(if c.flag("general", "start_menu", true) { 1 } else { 0 }, if c.flag("general", "start_on_startup", true) { 1 } else { 0 })
+        return .Some(.None)
+    }
+    // Nothing answered, so a socket still there was left by an apex that died.
+    std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
+    let fd = std.sys.Unix.listen_with_mode(socket_path(), 8, 384) catch { std.sys.IoError { .. } => return .None }
+    .Some(.Some(move fd))
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, Native } {
         let arg = std.sys.Env.arg(0) ?? ""
-        if summon_running() { return 0 }
-        // Nothing answered, so a socket still there was left by an apex that died.
-        std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
-        let listener = std.sys.Unix.listen_with_mode(socket_path(), 8, 384) catch { std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("apex: cannot listen on ${socket_path()}")
-            return 1
-        } }
-        let s = State { listener: listener.borrow().raw_fd() }
+        if if std.os.target() is .Windows { Native.summon_running() == 1 } else { summon_running() } { return 0 }
+        // As administrator the hotkey works over other programs that are one. Refused, apex runs without.
+        if std.os.target() is .Windows && Native.elevate(arg) == 1 { return 0 }
+        let s = State {}
         s.load(true)
         s.reset()
-        if arg != "daemon" { s.update(.Summon) }
+        let .Some(listener) = claim(s.config) else {
+            std.sys.Stdio.eprintln("apex: cannot listen on ${socket_path()}")
+            return 1
+        }
+        if listener is .Some(l) { s.listener = l.borrow().raw_fd() }
+        if arg != "daemon" {
+            // Windows' window has to exist before it can be put in its place.
+            if std.os.target() is .Windows { s.events = 1 } else { s.update(.Summon) }
+        }
         let r = ui.app.Runner.open<Win, Msg>()
         r.set_quit_policy(.Explicit)
         while !s.quit && r.next(mut s,
@@ -60,12 +79,14 @@ pub fn main() -> u8 {
                 })
                 sh.on_change({ i => Msg.Focus { on: i.focused } })
                 sh.on_close(.Back)
-                sh.fd(s.listener, .Summon)
+                if s.listener >= 0 { sh.fd(s.listener, .Summon) }
+                // A time already past, and never the same one twice, so it is delivered at once.
+                if s.events != 0 { sh.at("reported", s.reports, .Reported) }
             },
             { _id, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds =>
-                if msg is .Summon {
-                    let peer = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => return }
+                if msg is .Summon && listener is .Some(l) {
+                    let peer = std.sys.Unix.accept(l) catch { std.sys.IoError { .. } => return }
                     std.sys.Fs.close_quiet(move peer)
                 }
                 let refocus = false
@@ -75,16 +96,32 @@ pub fn main() -> u8 {
                 }
                 let was = (s.focus, s.mode, s.visible)
                 s.update(move msg)
+                if std.os.target() is .Windows && s.visible && !was.2 { Native.place(); s.grabs = 50 }
                 if refocus || was != (s.focus, s.mode, s.visible) {
                     cmds.focus(if s.mode is .Actions { ui.Id.none() } else { field_id(s.focus) })
                 }
-            }) { load_icons(mut r, mut s) }
+            }) {
+            load_icons(mut r, mut s)
+            if std.os.target() is .Windows {
+                let events = Native.events()
+                if events != 0 { s.reports += 1 }
+                s.events = s.events | events
+                if s.visible && s.grabs > 0 {
+                    s.grabs = if Native.focus() == 1 { 0 } else { s.grabs - 1 }
+                    if s.grabs > 0 { r.wake_now() }
+                }
+            }
+        }
         r.close()
-        std.sys.Fs.close_quiet(move listener)
-        std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
+        if move listener is .Some(l) {
+            std.sys.Fs.close_quiet(move l)
+            std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
+        }
+        if std.os.target() is .Windows { Native.end() }
         if s.restart {
             let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 1 }
-            let _ = start([me], "")
+            // Through `start` it would lose the administrator rights this one already has.
+            let _ = if std.os.target() is .Windows { Native.start(me, "", "", 0, 1) == 1 } else { start([me], "") }
         }
     }
     0

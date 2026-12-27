@@ -13,7 +13,7 @@ test "exec lines lose their quotes and field codes" {
 }
 
 test "this system's icons and the drawn ones decode" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Native } {
         assert load_icon("!link").len() == 52 * 52 * 4
         assert load_icon("no-such-icon-anywhere").len() == 52 * 52 * 4
     }
