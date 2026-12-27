@@ -10,15 +10,15 @@ A keyboard launcher for Linux and Windows, in the style of Raycast. Written in
 Fuzzy search over your apps with icons, ranked by what you use; quicklinks
 with arguments; scripts; aliases; and an actions panel behind `Ctrl+K`.
 
-The Rust version, for Windows only, is on the `rust` branch and is what
-`cargo install apex-launcher` installs.
+This is the Blood version, kept on its own branch. The main version is written
+in Rust, lives on `main`, and is what `cargo install apex-launcher` installs.
 
 ## Status
 
 Linux works on Wayland compositors with layer shell, such as Hyprland and
 Sway. The Windows version is new: it has run under Wine, but not yet on a real
 Windows PC. Blood itself is still pre-release. It uses about 130 MB of memory,
-of which about 20 MB is its own; the rest is mostly the graphics driver.
+of which about 30 MB is its own; the rest is mostly shared graphics libraries.
 
 ## Install on Linux
 
