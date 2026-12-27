@@ -1,0 +1,282 @@
+/// The window: search bar, list, bottom bar, and the actions or form panel over them.
+namespace apex
+
+pub const WIN_W: f32 = 680.0
+pub const WIN_H: f32 = 459.0
+const BAR_H: f32 = 34.0
+const INPUT_H: f32 = 58.0
+const TRACK_W: f32 = 16.0
+
+@derive(Copy)
+struct Palette {
+    bg: ui.Color, text: ui.Color, dim: ui.Color, faint: ui.Color, select: ui.Color, panel: ui.Color
+    badge: ui.Color, badge_edge: ui.Color, badge_text: ui.Color, border: ui.Color, thumb: ui.Color
+}
+
+fn c(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+/// The toolkit blends in linear light, where a little white over a dark window goes a long way and
+/// black over a light one does not, hence the lopsided alphas.
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: c(0x121216, 1.0), text: c(0xF4F4F6, 1.0), dim: c(0xF4F4F6, 0.20), faint: c(0xFFFFFF, 0.013)
+            select: c(0xFFFFFF, 0.020), panel: c(0x26262B, 0.98), badge: c(0xFFFFFF, 0.026), badge_edge: c(0xFFFFFF, 0.036)
+            badge_text: c(0xF4F4F6, 0.39), border: c(0xFFFFFF, 0.024), thumb: c(0xFFFFFF, 0.20)
+        }
+    } else {
+        Palette {
+            bg: c(0xF6F6F8, 1.0), text: c(0x1B1B1F, 1.0), dim: c(0x1B1B1F, 0.75), faint: c(0x000000, 0.17)
+            select: c(0x000000, 0.14), panel: c(0xF0F0F3, 0.98), badge: c(0x000000, 0.18), badge_edge: c(0x000000, 0.28)
+            badge_text: c(0x1B1B1F, 0.88), border: c(0x000000, 0.28), thumb: c(0x000000, 0.65)
+        }
+    }
+}
+
+/// The node of a text field, for giving it the keyboard.
+pub fn field_id(slot: u64) -> ui.Id {
+    let root = ui.Id.root().child("root")
+    if slot >= FIRST_FORM { root.child("over").child("panel").child("f$slot") } else { root.child("main").child("bar").child("f$slot") }
+}
+
+fn ink(color: ui.Color, size: f32) -> ui.Style { ui.Style { color: .Some(color), font: ui.Font.sized(size, 0) } }
+
+fn fixed(w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } } }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    let opacity = std.num.parse_f64(s.config.string("appearance", "opacity") ?? "0.5") catch { _ => 0.5 }
+    let glass = v.style(ui.Style {
+        bg: .Some(p.bg.with_alpha(std.num.clamp(opacity, 0.0, 1.0).to_f32())), radius: 12.0
+        border_w: 1.0, border: .Some(p.border), clip_children: true
+    })
+    v.stack("root", ui.Box { h: .Fill, style: glass }) { mut v =>
+        v.col("main", ui.Box.fill()) { mut v =>
+            draw_bar(s, p, mut v)
+            line(p, "top", mut v)
+            draw_list(s, p, mut v)
+            line(p, "bottom", mut v)
+            draw_hints(s, p, mut v)
+        }
+        if !(s.mode is .Search) {
+            v.col("over", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 8.0, bottom: BAR_H + 8.0 } }) { mut v =>
+                if s.mode is .Form { draw_form(s, p, mut v) } else { draw_actions(s, p, mut v) }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Enter)
+    v.key(.Up, ui.Mods {}, .Move { by: -1 })
+    v.key(.Down, ui.Mods {}, .Move { by: 1 })
+    v.key(.PageUp, ui.Mods {}, .Move { by: -8 })
+    v.key(.PageDown, ui.Mods {}, .Move { by: 8 })
+    v.key(.Tab, ui.Mods {}, .Tab { back: false })
+    v.key(.Tab, ui.Mods { shift: true }, .Tab { back: true })
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Actions)
+}
+
+fn line(p: Palette, key: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.faint) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+fn draw_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let big = ui.Font.sized(20.0, 0)
+    let st = v.style(ui.Style {
+        font: big, color: .Some(if s.query.value.is_empty() { p.dim } else { p.text }), caret_ink: .Some(p.text), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+    })
+    v.row("bar", ui.Box { h: .Fixed { pt: INPUT_H }, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        let shows = s.shows_args()
+        let hint = "Search apps and commands…"
+        // With arguments the query hugs its text, so their fields follow right after it.
+        let w: ui.Sizing = if shows {
+            let text = v.measure_text(if s.query.value.is_empty() { hint } else { s.query.value }, big)
+            .Fixed { pt: std.num.clamp(text + 14.0, 40.0, 330.0) }
+        } else { .Fill }
+        v.text_field("f0", hint, s.query, ui.FieldSpec { w, style: st }) { move c => Msg.Edit { slot: QUERY, change: move c } }
+        let caret = s.query.selection
+        if shows && caret.anchor == caret.caret && caret.caret == s.query.value.len() {
+            v.on_key(.Right, ui.Mods {}, .Jump { slot: FIRST_ARG, end: false })
+            if s.alias_typed() { v.on_key(.Space, ui.Mods {}, .Jump { slot: FIRST_ARG, end: false }) }
+        }
+        if shows {
+            for i in 0..s.args.len() { draw_arg(s, p, i, mut v) }
+        }
+    }
+}
+
+fn draw_arg(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
+    let slot = FIRST_ARG + i
+    let font = ui.Font.sized(15.0, 0)
+    let name = if s.args[i].required { s.args[i].name.clone() } else { "${s.args[i].name} (${s.args[i].default})" }
+    let st = v.style(ui.Style {
+        font, color: .Some(if s.arg_fields[i].value.is_empty() { p.dim } else { p.text }), caret_ink: .Some(p.text), bg: .Some(p.faint), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), border_w: 1.0
+        border: .Some(if s.focus == slot { p.dim } else { p.badge_edge })
+    })
+    let w = std.num.max(v.measure_text(name, font), v.measure_text(s.arg_fields[i].value, font))
+    v.text_field("f$slot", name, s.arg_fields[i], ui.FieldSpec {
+        w: .Fixed { pt: std.num.clamp(w + 26.0, 60.0, if s.args.len() > 2 { 140.0 } else { 220.0 }) }, h: .Fixed { pt: 32.0 }, style: st
+    }) { move c => Msg.Edit { slot, change: move c } }
+    let sel = s.arg_fields[i].selection
+    if sel.anchor != sel.caret { return }
+    if sel.caret == 0 { v.on_key(.Left, ui.Mods {}, .Jump { slot: slot - 1, end: true }) }
+    if s.arg_fields[i].value.is_empty() { v.on_key(.Backspace, ui.Mods {}, .Jump { slot: slot - 1, end: true }) }
+    if sel.caret == s.arg_fields[i].value.len() && i + 1 < s.args.len() { v.on_key(.Right, ui.Mods {}, .Jump { slot: slot + 1, end: false }) }
+}
+
+/// The lines in view, and where the first one's top is against the list's.
+fn in_view(s: State) -> (u64, u64, f32) {
+    let y: f32 = 0.0 - s.scroll
+    let first: Option<u64> = .None
+    let top: f32 = 0.0
+    let end: u64 = 0
+    for i in 0..s.lines.len() {
+        let next = y + s.lines[i].height()
+        if next > 0.0 && y < LIST_H {
+            if first is .None { first = .Some(i); top = y }
+            end = i + 1
+        }
+        y = next
+    }
+    (first ?? 0, end, top)
+}
+
+fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.row("list", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 6.0, bottom: 6.0 } }) { mut v =>
+        if s.rows.is_empty() {
+            let st = v.style(ink(p.dim, 14.0))
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", "No results", st) }
+        } else {
+            let (first, end, top) = in_view(s)
+            v.list("rows", ui.Box { h: .Fixed { pt: LIST_H } }, ui.ListAt { first, end, anchor: first, top, sticky: .None, count: s.lines.len() }) { mut v =>
+                for i in first..end {
+                    if s.lines[i].heading.is_empty() { draw_row(s, p, s.lines[i].row, mut v) } else {
+                        let st = v.style(ink(p.dim, 12.0))
+                        v.row_at("head", i, ui.Box { h: .Fixed { pt: HEADER_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                            v.text("t", s.lines[i].heading, st)
+                        }
+                    }
+                }
+            }
+        }
+        draw_scrollbar(s, p, mut v)
+    }
+    v.on_input({ move e => match e.kind {
+        .Wheel { dx: _, dy, precise } => .Send(.Wheel { dy: if precise { dy } else { dy * 2.0 } })
+        _ => .Pass
+    } })
+}
+
+fn draw_row(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
+    let item = s.rows[i].clone()
+    let off = s.listing is .Manage && item.subtitle == "Off"
+    let st = v.style(ui.Style {
+        radius: 8.0, bg: .Some(if i == s.selected { p.select } else { ui.Color.clear() }), opacity: if off { 0.45 } else { 1.0 }
+    })
+    let title = v.style(ink(p.text, 15.0))
+    let dim = v.style(ink(p.dim, 15.0))
+    let kind = v.style(ink(p.dim, 12.5))
+    v.row_at("row", i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        v.image("icon", ui.Size { w: 26.0, h: 26.0 }, s.icons.lookup(item.icon) ?? ui.ImageId.none())
+        v.decorative()
+        v.row("name", ui.Box { w: .Hug, max_w: 420.0, align: .Center }) { mut v => v.text("t", item.title, title) }
+        if !item.category.is_empty() { v.text("cat", item.category, dim) }
+        if !item.badge.is_empty() {
+            let pill = v.style(ui.Style {
+                radius: 6.0, bg: .Some(p.badge), border_w: 1.0, border: .Some(p.badge_edge), color: .Some(p.badge_text)
+                font: ui.Font.sized(11.0, 0)
+            })
+            let label = v.style(ink(p.badge_text, 11.0))
+            v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: pill }) { mut v =>
+                v.text("t", std.text.upper(item.badge), label)
+            }
+        }
+        v.space()
+        v.text("kind", item.subtitle, kind)
+    }
+    v.on_click(.Click { row: i })
+    v.on_input({ move e => match e.kind {
+        .Move => .Send(.Hover { row: i, x: e.x, y: e.y })
+        // Only the topmost node hears the wheel, so the list's own handler never does over a row.
+        .Wheel { dx: _, dy, precise } => .Send(.Wheel { dy: if precise { dy } else { dy * 2.0 } })
+        _ => .Pass
+    } })
+}
+
+/// How far down the scrollbar the pointer is, holding the thumb by its middle.
+fn along(e: ui.InputEvent, thumb: f32) -> f32 {
+    std.num.clamp((e.y - e.rect.y - thumb / 2.0) / (LIST_H - thumb), 0.0, 1.0)
+}
+
+fn draw_scrollbar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let range = s.max_scroll()
+    if range <= 0.0 {
+        v.spacer("track", .Fixed { pt: 8.0 }, .Fill)
+        return
+    }
+    let thumb = std.num.max(LIST_H * LIST_H / (LIST_H + range), 36.0)
+    let st = v.style(ui.Style { bg: .Some(p.thumb), radius: 3.0 })
+    v.col("track", ui.Box { w: .Fixed { pt: TRACK_W }, h: .Fill, align: .Center, pad: ui.Insets { top: (LIST_H - thumb) * s.scroll / range } }) { mut v =>
+        v.rect("thumb", ui.Box { style: st, ..fixed(5.0, thumb) })
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Send(.Drag { to: along(e, thumb), down: true })
+        .Move => .Send(.Drag { to: along(e, thumb), down: false })
+        .Up { .. } | .Cancel => .Send(.Drop)
+        _ => .Pass
+    } })
+}
+
+fn draw_hints(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ink(p.dim, 12.5))
+    v.row("hints", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        v.text("name", if s.notice.is_empty() { "Apex" } else { s.notice }, st)
+        v.space()
+        v.text("keys", match s.mode {
+            .Search => if s.listing is .Manage { "Toggle  Enter      Actions Ctrl+K" } else { "Open  Enter      Actions Ctrl+K" }
+            .Actions => "Select  Enter      Back Esc"
+            .Form => "Save  Enter      Next Tab      Back Esc"
+        }, st)
+    }
+}
+
+fn panel_style(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.panel), radius: 10.0, border_w: 1.0, border: .Some(p.border), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35 }
+}
+
+fn draw_actions(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(panel_style(p))
+    v.col("panel", ui.Box { w: .Fixed { pt: 300.0 }, pad: ui.Insets.all(6.0), style: st }) { mut v =>
+        for i in 0..s.actions.len() {
+            let row = v.style(ui.Style { radius: 6.0, bg: .Some(if i == s.action { p.select } else { ui.Color.clear() }) })
+            let label = v.style(ink(p.text, 14.0))
+            v.row_at("act", i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: row }) { mut v =>
+                v.text("t", s.actions[i].label, label)
+            }
+            v.on_click(.ClickAction { at: i })
+            v.on_input({ move e => match e.kind {
+                .Move => .Send(.HoverAction { at: i })
+                _ => .Pass
+            } })
+        }
+    }
+}
+
+fn draw_form(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(panel_style(p))
+    v.col("panel", ui.Box { w: .Fixed { pt: 460.0 }, gap: 4.0, pad: ui.Insets.xy(14.0, 12.0), style: st }) { mut v =>
+        let title = v.style(ink(p.text, 14.0))
+        let label = v.style(ink(p.dim, 12.0))
+        v.text("title", s.form_title, title)
+        for i in 0..s.form.len() {
+            let slot = FIRST_FORM + i
+            v.spacer("gap$i", .Fill, .Fixed { pt: 2.0 })
+            v.text("l$i", s.form[i].label, label)
+            let box = v.style(ui.Style {
+                font: ui.Font.sized(14.0, 0), color: .Some(p.text), bg: .Some(p.faint), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0)
+                border_w: 1.0, border: .Some(if s.focus == slot { p.dim } else { p.badge_edge })
+            })
+            v.text_field("f$slot", "", s.form[i].value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: box }) { move c => Msg.Edit { slot, change: move c } }
+        }
+    }
+}

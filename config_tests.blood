@@ -1,0 +1,74 @@
+namespace apex
+
+const SAMPLE: str = """
+# keep me
+[general]
+start_on_startup = false  # why
+
+[aliases]
+gh = "github"
+
+[quicklinks.github]
+name = 'Search GitHub'
+link = 'https://github.com/search?q={query}#top' # a comment
+
+[quicklinks.empty]
+name = 'No link'
+
+[sources]
+10 = 'C:\\tools'
+2 = '/opt/x'
+"""
+
+test "sections, comments, quotes and numbered lists parse" {
+    let c = Config.parse(SAMPLE)
+    assert !c.flag("general", "start_on_startup", true)
+    assert c.flag("plugins", "search", true)
+    let l = c.links()
+    assert l.len() == 1 && l[0].slug == "github" && l[0].name == "Search GitHub"
+    assert l[0].link == "https://github.com/search?q={query}#top"
+    let s = c.list(SOURCES)
+    assert s.len() == 2 && s[0] == "/opt/x"
+    assert Config.parse(DEFAULT_CONFIG).links().is_empty()
+}
+
+test "an alias edit replaces the same alias and the same target only" {
+    let t = with_alias(SAMPLE, "g", "GitHub")
+    let a = Config.parse(t).aliases()
+    assert a.len() == 1 && a[0].name == "g" && a[0].target == "GitHub"
+    assert t.contains("# keep me\n") && t.contains("# a comment")
+    assert Config.parse(without_alias(t, "github")).aliases().is_empty()
+    assert with_alias("x = 1\n", "a", "b") == "x = 1\n\n[aliases]\na = 'b'\n"
+}
+
+test "a key edit keeps its comment, and adds what is missing" {
+    let t = with_key(SAMPLE, "general", "start_on_startup", "true")
+    assert t.contains("start_on_startup = true  # why\n")
+    assert with_key("[general]\na = 1\n\n[x]\nb = 2\n", "general", "b", "3") == "[general]\na = 1\nb = 3\n\n[x]\nb = 2\n"
+}
+
+test "a section edit spares every other section" {
+    let t = with_section(SAMPLE, "quicklinks.github", [("name", "it's"), ("link", "/a b"), ("open_with", "")])
+    let l = Config.parse(t).links()
+    assert l.len() == 1 && l[0].name == "it's" && l[0].link == "/a b"
+    assert !t.contains("open_with") && t.contains("# keep me")
+    assert Config.parse(with_list(t, HIDDEN, ["a", "b"])).list(HIDDEN).len() == 2
+}
+
+test "script folders default until the file has a scripts section" {
+    assert Config.parse("").script_folders().len() == 1
+    assert Config.parse("[scripts]\n").script_folders().is_empty()
+}
+
+test "names and values are cleaned to what the file can hold" {
+    assert clean_key("  My Link! ") == "my-link"
+    assert clean_value("it's \"x\"\n") == "it's x"
+    assert clean_value("{argument name=\"q\"}") == "{argument name=\"q\"}"
+}
+
+test "home and environment variables expand, and unset ones stay" {
+    provide { std.sys.SystemEnv } {
+        assert expand_path("~/x") == "${home()}/x"
+        assert expand_env("%HOME%/a%b %NOPE_X%") == "${home()}/a%b %NOPE_X%"
+    }
+}

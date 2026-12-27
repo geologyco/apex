@@ -1,0 +1,346 @@
+/// The user's `config.toml`: a small TOML subset, read here and edited by line surgery, so
+/// every line and comment apex does not own survives byte for byte.
+namespace apex
+
+pub const SOURCES: str = "sources"
+pub const SCRIPTS: str = "scripts"
+pub const HIDDEN: str = "hidden"
+const ALIASES: str = "aliases"
+const QUICKLINKS: str = "quicklinks"
+
+pub const DEFAULT_CONFIG: str = """
+# Apex configuration. "Apex: Reload" picks up changes to everything but
+# [general], [appearance] and [plugins], which need "Apex: Restart".
+
+[general]
+# Start apex when you log in. On Linux this writes ~/.config/autostart/apex.desktop;
+# a compositor without XDG autostart, like Hyprland, should run `apex daemon` itself.
+start_on_startup = false
+
+[appearance]
+# "system" follows the desktop's light/dark setting; "dark" or "light" pins one.
+theme = "system"
+# How solid the window's background is: 0.0 (clear) to 1.0 (solid). The blur
+# behind it comes from the compositor.
+opacity = 0.5
+
+[plugins]
+search = true
+quicklinks = true
+scripts = true
+commands = true
+
+# Quicklinks open a link, folder or program by name. Create and edit them from
+# inside apex with Ctrl+K, or by hand:
+#
+#   [quicklinks.github]
+#   name = 'Search GitHub'
+#   link = 'https://github.com/search?q={argument name="query"}'
+#   open_with = 'firefox'       # optional; defaults to the system handler
+#
+# A link to a script (.sh, .py or .ps1) runs it, passing what follows its path
+# as arguments; window = 'keep' or 'close' runs it in a terminal.
+
+# Extra folders of programs and scripts to list, scanned one level deep:
+#
+#   [sources]
+#   1 = '~/Applications'
+
+# Folders of scripts, each script a command. Listing any replaces the default:
+#
+#   [scripts]
+#   1 = '~/dotfiles/linux/scripts/apex'
+"""
+
+priv struct Row { section: str, key: str, value: str }
+
+pub struct Link { slug: str, name: str, link: str, open_with: str = "", window: str = "" }
+
+pub struct Alias { name: str, target: str }
+
+pub struct Config { rows: Vec<Row> = [], sections: Vec<str> = [] }
+
+/// The line up to its `#` comment; a `#` inside either kind of quotes is text.
+priv fn without_comment(line: str) -> str {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '"' || c == '\'' {
+            if quote == c { quote = 0 } else if quote == 0 { quote = c }
+        } else if c == '#' && quote == 0 {
+            return line[0..i]
+        }
+    }
+    line.clone()
+}
+
+/// The lower-cased name of a `[section]` line.
+priv fn header(line: str) -> Option<str> {
+    let s = without_comment(line).trim()
+    if s.len() >= 2 && s.starts_with("[") && s.ends_with("]") {
+        .Some(std.text.lower(s[1..s.len() - 1].trim()))
+    } else { .None }
+}
+
+/// Matched quotes come off; there are no escapes, so Windows paths stay literal.
+priv fn unquote(v: str) -> str {
+    let n = v.len()
+    if n >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') && v.byte(n - 1) == v.byte(0) {
+        return v[1..n - 1]
+    }
+    v.clone()
+}
+
+priv fn quote(v: str) -> str { if v.contains("'") { "\"$v\"" } else { "'$v'" } }
+
+/// The key, lower-cased, and unquoted value of a `key = value` line.
+priv fn pair(line: str) -> Option<(str, str)> {
+    let p = std.text.split_once(without_comment(line), "=") catch { NotFound {} => return .None }
+    let key = std.text.lower(p.before.trim())
+    let value = unquote(p.after.trim()).clone()
+    .Some((key, value))
+}
+
+pub fn Config.parse(text: str) -> Config {
+    let c = Config {}
+    let section = ""
+    for line in text.lines() {
+        if header(line) is .Some(h) {
+            section = h.clone()
+            c.sections.push(h.clone())
+        } else if pair(line) is .Some(kv) {
+            c.rows.push(Row { section: section.clone(), key: kv.0.clone(), value: kv.1.clone() })
+        }
+    }
+    c
+}
+
+/// The last value written for the key wins.
+pub fn Config.string(c: Config, section: str, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for r in c.rows { if r.section == section && r.key == key { out = .Some(r.value.clone()) } }
+    out
+}
+
+pub fn Config.flag(c: Config, section: str, key: str, default: bool) -> bool {
+    match c.string(section, key) {
+        .Some(v) => std.text.eq_ignore_ascii_case(v, "true")
+        .None => default
+    }
+}
+
+/// A numbered-key section's values in key order.
+pub fn Config.list(c: Config, section: str) -> Vec<str> {
+    let items: Vec<(u64, str)> = []
+    for r in c.rows {
+        if r.section == section {
+            let n = std.num.parse_u64(r.key) catch { _ => continue }
+            items.push((n, r.value.clone()))
+        }
+    }
+    items.sort_by({ a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } })
+    let out: Vec<str> = []
+    for i in items { out.push(i.1.clone()) }
+    out
+}
+
+/// The `[scripts]` list; with no such section at all, the folder dotfiles keeps them in.
+pub fn Config.script_folders(c: Config) -> Vec<str> {
+    if c.sections.contains(SCRIPTS) { return c.list(SCRIPTS) }
+    if std.os.target() is .Windows { ["~\\dotfiles\\windows\\scripts\\apex"] } else { ["~/dotfiles/linux/scripts/apex"] }
+}
+
+pub fn Config.aliases(c: Config) -> Vec<Alias> {
+    let out: Vec<Alias> = []
+    for r in c.rows { if r.section == ALIASES { out.push(Alias { name: r.key.clone(), target: r.value.clone() }) } }
+    out
+}
+
+/// Every `[quicklinks.<slug>]` that has a link, sorted by name.
+pub fn Config.links(c: Config) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for s in c.sections {
+        let slug = std.text.strip_prefix(s, "quicklinks.") catch { NotFound {} => continue }
+        if slug.is_empty() || slug.contains(".") || out.any({ l => l.slug == slug }) { continue }
+        let get = c.string(s, "link") ?? ""
+        let link = get.trim()
+        if link.is_empty() { continue }
+        let name = (c.string(s, "name") ?? "").trim()
+        out.push(Link {
+            name: if name.is_empty() { slug.clone() } else { name }
+            open_with: (c.string(s, "open_with") ?? "").trim()
+            window: (c.string(s, "window") ?? "").trim()
+            slug, link
+        })
+    }
+    out.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    out
+}
+
+// ---- line surgery ----
+
+priv fn joined(lines: Vec<str>) -> str { "${std.text.join(lines, "\n")}\n" }
+
+/// Just past the last non-blank line of `section`.
+priv fn section_end(lines: Vec<str>, section: str) -> Option<u64> {
+    let inside = false
+    let end: Option<u64> = .None
+    for i in 0..lines.len() {
+        if header(lines[i]) is .Some(h) {
+            if inside { break }
+            inside = h == section
+            if inside { end = .Some(i + 1) }
+        } else if inside && !lines[i].trim().is_empty() {
+            end = .Some(i + 1)
+        }
+    }
+    end
+}
+
+/// Adds `line` at the end of `section`, creating the section if it is missing.
+priv fn add_line(mut lines: Vec<str>, section: str, line: str) {
+    match section_end(lines, section) {
+        .Some(at) => lines.insert(at, line.clone()) catch { NotFound {} => {} }
+        .None => {
+            if !lines.is_empty() && !lines[lines.len() - 1].trim().is_empty() { lines.push("") }
+            lines.push("[$section]")
+            lines.push(line.clone())
+        }
+    }
+}
+
+/// `text` without the `[aliases]` lines for `name` or `target`.
+priv fn drop_aliases(text: str, name: str, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for line in text.lines() {
+        if header(line) is .Some(h) {
+            inside = h == ALIASES
+        } else if inside && pair(line) is .Some(kv) {
+            if kv.0 == name || std.text.eq_ignore_ascii_case(kv.1, target) { continue }
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// One alias per target and one target per alias.
+pub fn with_alias(text: str, name: str, target: str) -> str {
+    let lines = drop_aliases(text, name, target)
+    add_line(mut lines, ALIASES, "$name = ${quote(target)}")
+    joined(lines)
+}
+
+pub fn without_alias(text: str, target: str) -> str { joined(drop_aliases(text, "", target)) }
+
+/// Replaces one `key = value` line in place, keeping its trailing comment.
+pub fn with_key(text: str, section: str, key: str, value: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    let done = false
+    for line in text.lines() {
+        if header(line) is .Some(h) {
+            inside = h == section
+        } else if inside && !done && pair(line) is .Some(kv) {
+            if kv.0 == key {
+                let comment = line[without_comment(line).len()..line.len()]
+                out.push(if comment.is_empty() { "$key = $value" } else { "$key = $value  $comment" })
+                done = true
+                continue
+            }
+        }
+        out.push(line.clone())
+    }
+    if !done { add_line(mut out, section, "$key = $value") }
+    joined(out)
+}
+
+pub fn without_section(text: str, section: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in text.lines() {
+        if header(line) is .Some(h) { inside = h == section }
+        if !inside { out.push(line.clone()) }
+    }
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() { out.truncate(out.len() - 1) }
+    joined(out)
+}
+
+/// Replaces a whole `[section]`; empty values are left out.
+pub fn with_section(text: str, section: str, entries: Vec<(str, str)>) -> str {
+    let out = without_section(text, section)
+    out.push("\n[$section]\n")
+    for e in entries { if !e.1.is_empty() { out.push("${e.0} = ${quote(e.1)}\n") } }
+    out
+}
+
+pub fn with_list(text: str, section: str, values: Vec<str>) -> str {
+    let entries: Vec<(str, str)> = []
+    for i in 0..values.len() { entries.push(("${i + 1}", values[i].clone())) }
+    with_section(text, section, entries)
+}
+
+/// Free text as a bare TOML key: `a-z 0-9 - _ .`, spaces becoming `-`.
+pub fn clean_key(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = std.text.lower(text.trim())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' { out.push_byte(c) }
+        else if c == ' ' { out.push_byte('-') }
+    }
+    out.to_str() ?? ""
+}
+
+/// Drops what `quote` cannot write: control characters, and double quotes beside an apostrophe.
+pub fn clean_value(text: str) -> str {
+    let both = text.contains("'") && text.contains("\"")
+    let out = std.bytes.Bytes.new()
+    let s = text.trim()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != 127 && !(both && c == '"') { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+// ---- paths ----
+
+pub fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+}
+
+/// A leading `~`, alone or before a separator, as the home folder.
+pub fn expand_home(text: str) -> str needs { std.sys.Env } {
+    if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+        let h = home()
+        if !h.is_empty() { return "$h${text[1..text.len()]}" }
+    }
+    text.clone()
+}
+
+/// Each `%NAME%` as that variable; one that is not set stays as written.
+pub fn expand_env(text: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("%", at) catch { NotFound {} => break }
+        let end = text.find_from("%", start + 1) catch { NotFound {} => break }
+        out.push(text[at..start])
+        let name = text[start + 1..end]
+        let value: Option<str> = if name.is_empty() { .None } else { std.sys.Env.var(name.clone()) }
+        match value {
+            .Some(v) => out.push(v)
+            .None => out.push(text[start..end + 1])
+        }
+        at = end + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// A path from the config, ready to use, with this system's separators.
+pub fn expand_path(path: str) -> str needs { std.sys.Env } {
+    let p = expand_env(expand_home(path.trim()))
+    if std.os.target() is .Windows { p.replace("/", "\\") } else { p.replace("\\", "/") }
+}

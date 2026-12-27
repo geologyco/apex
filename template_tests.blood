@@ -1,0 +1,80 @@
+namespace apex
+
+priv fn names(link: str) -> str {
+    let out: Vec<str> = []
+    for a in Template.parse(link).args { out.push(if a.required { a.name.clone() } else { "${a.name}=${a.default}" }) }
+    std.text.join(out, ",")
+}
+priv fn fill(link: str, values: Vec<str>) -> str needs { std.sys.Env } { Template.parse(link).fill(values) }
+/// The path and arguments a script link runs, or "" when it runs none.
+priv fn script_of(link: str, values: Vec<str>) -> str needs { std.sys.Env } {
+    let t = Template.parse(link)
+    let .Some(s) = t.script() else { return "" }
+    let out: Vec<str> = [t.render(s.start, s.end, values, false, true)]
+    for a in t.argv(s.args, values) { out.push(a.clone()) }
+    std.text.join(out, "|")
+}
+
+test "both spellings of a placeholder take an argument" {
+    assert names("https://x.dev/s?q={query}") == "query"
+    assert names("https://x.dev/{argument name=\"search\"}") == "search"
+    assert names("https://x.dev/{argument name='a b'}") == "a b"
+    assert names("https://x.dev/{argument name=q}") == "q"
+    assert names("https://x.dev/{argument}") == "query"
+    assert names("https://x.dev/{}") == "query"
+    assert names("https://x.dev") == "" && names("no closing {brace") == ""
+}
+
+test "a shared name is one argument and three is the most" {
+    provide { std.sys.SystemEnv } {
+        assert names("https://x.dev/{q}?also={argument name=\"q\"}") == "q"
+        assert names("https://x.dev/{argument}/{argument}") == "query,query"
+        assert fill("https://x.dev/{a}/{b}/{c}/{d}", ["1", "2", "3"]) == "https://x.dev/1/2/3/{d}"
+    }
+}
+
+test "a default makes an argument optional" {
+    provide { std.sys.SystemEnv } {
+        let link = "https://t.dev/?sl={argument name=\"from\" default=\"auto\"}&tl={argument name=\"to\"}"
+        assert names(link) == "from=auto,to"
+        assert fill(link, ["", "de"]) == "https://t.dev/?sl=auto&tl=de"
+        assert fill(link, ["fr", "de"]) == "https://t.dev/?sl=fr&tl=de"
+        let t = Template.parse(link)
+        assert t.missing(["fr", ""]) && !t.missing(["", "de"]) && t.missing([])
+    }
+}
+
+test "values are encoded in URLs, not paths, and modifiers apply in order" {
+    provide { std.sys.SystemEnv } {
+        assert fill("https://x.dev/s?q={q}&r={q}", ["rust lang&c"]) == "https://x.dev/s?q=rust%20lang%26c&r=rust%20lang%26c"
+        assert fill("/notes/{name}.md", ["my file"]) == "/notes/my file.md"
+        assert fill("https://github.com/{argument name=\"repo\" | raw}", ["a/b"]) == "https://github.com/a/b"
+        assert fill("mailto:me@x.dev?subject={s | percent-encode}", ["hi there"]) == "mailto:me@x.dev?subject=hi%20there"
+        assert fill("https://x.dev/{q | trim | uppercase}", ["  ab c "]) == "https://x.dev/AB%20C"
+        assert names("https://x.dev/{argument name=\"a|b\" | nope}") == "a|b"
+    }
+}
+
+test "a GUID is a shell folder and doubled braces keep the outer pair" {
+    provide { std.sys.SystemEnv } {
+        let pc = "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        assert names(pc) == "" && fill(pc, []) == pc
+        assert fill("https://x.dev/{{q}}", ["v"]) == "https://x.dev/{v}"
+    }
+}
+
+test "a script link splits like a command line but values never split" {
+    provide { std.sys.SystemEnv } {
+        assert script_of("/My Scripts/deploy.sh -Env prod", []) == "/My Scripts/deploy.sh|-Env|prod"
+        assert script_of("\"/My Scripts/x.py\" one", []) == "/My Scripts/x.py|one"
+        assert script_of("https://x.dev/install.sh", []) == "" && script_of("/opt/app --flag", []) == ""
+        assert script_of("/s/x.sh -m {msg} \"two words\" \"\" \"Hi {who}!\"", ["a b", "Bo"]) == "/s/x.sh|-m|a b|two words||Hi Bo!"
+    }
+}
+
+test "typed values are never expanded" {
+    provide { std.sys.SystemEnv } {
+        assert fill("/x/{q}", ["%HOME%"]) == "/x/%HOME%"
+        assert fill("%HOME%/x", []).starts_with("/")
+    }
+}

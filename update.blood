@@ -1,0 +1,433 @@
+/// What each key, click and command does.
+namespace apex
+
+pub enum Msg {
+    Edit { slot: u64, change: ui.FieldChange }
+    Move { by: i64 }
+    /// Moves the caret to another field, at its end or its start.
+    Jump { slot: u64, end: bool }
+    Tab { back: bool }
+    Enter
+    Back
+    Actions
+    Hover { row: u64, x: f32, y: f32 }
+    Click { row: u64 }
+    HoverAction { at: u64 }
+    ClickAction { at: u64 }
+    Wheel { dy: f32 }
+    /// The pointer on the scrollbar, as a fraction of its height; `down` starts a drag.
+    Drag { to: f32, down: bool }
+    Drop
+    Focus { on: bool }
+    /// Sent a moment after the focus went, since a keyboard being plugged in takes it for a blink.
+    Unfocused
+    Summon
+}
+
+// ---- files ----
+
+priv fn config_dir() -> str needs { std.sys.Env } { "${std.sys.config_dir() ?? "."}/apex" }
+priv fn config_file() -> str needs { std.sys.Env } { "${config_dir()}/config.toml" }
+priv fn history_file() -> str needs { std.sys.Env } { "${std.sys.state_dir() ?? "."}/apex/frecency.tsv" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } }
+
+/// Replaces a file in one step, through a symlink rather than over it, since the config often
+/// is one into a dotfiles repo.
+priv fn save(path: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(folder_of(path)) catch { std.sys.IoError { .. } => return false }
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let data = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(target, data) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// `.None` when there is a config that cannot be read, which must then never be written over.
+priv fn read_config() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !exists(config_file()) { return .Some(DEFAULT_CONFIG) }
+    let text = std.sys.Fs.read_text(config_file()) catch { _ => return .None }
+    .Some(text)
+}
+
+/// Reads the config and, with `rescan`, the programs and scripts too.
+pub fn State.load(mut s: State, rescan: bool) needs { std.sys.Env, std.sys.Fs } {
+    match read_config() {
+        .Some(text) => {
+            if !exists(config_file()) { let _ = save(config_file(), text) }
+            s.config = Config.parse(text)
+        }
+        .None => s.notice = "Cannot read config.toml"
+    }
+    if rescan {
+        s.apps = scan_apps(s.config.list(SOURCES))
+        s.scripts = scan_scripts(s.config.script_folders())
+        s.history = Frecency.parse(std.sys.Fs.read_text(history_file()) catch { _ => "" })
+    }
+    s.rebuild()
+}
+
+/// Applies `change` to the config as it is on disk now, so edits made by hand are kept.
+fn State.edit_config(mut s: State, rescan: bool, change: |str| -> str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(text) = read_config() else {
+        s.notice = "Cannot read config.toml, so nothing was changed"
+        return
+    }
+    if !save(config_file(), change(text)) { s.notice = "Cannot write config.toml" }
+    s.load(rescan)
+    s.requery()
+}
+
+// ---- running things ----
+
+/// Hides apex after something started, remembering it; or stays, saying it did not.
+fn State.started(mut s: State, ok: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !ok {
+        s.mode = .Search
+        s.notice = "Could not start ${s.rows[s.selected].title}"
+        return
+    }
+    let now = now_s()
+    s.history.record(s.rows[s.selected].plugin, s.rows[s.selected].payload, now)
+    let _ = save(history_file(), s.history.to_text(now))
+    s.hide()
+}
+
+/// Opens a filled-in link: with `open_with`, a program or an app's name, or the usual handler.
+fn State.open_link(s: State, target: str, open_with: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = expand_path(open_with)
+    if program.is_empty() { return start(["xdg-open", target.clone()], "") }
+    if installed(program) { return start([program, target.clone()], "") }
+    let want = std.text.lower(open_with)
+    for a in s.apps {
+        if std.text.lower(a.name).contains(want) {
+            let argv = a.argv.clone()
+            argv.push(target.clone())
+            return start(argv, "")
+        }
+    }
+    false
+}
+
+fn State.run_link(mut s: State, l: Link, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let t = Template.parse(l.link)
+    let values = s.arg_values()
+    if t.missing(values) {
+        s.mode = .Search
+        for i in 0..t.args.len() {
+            if t.args[i].required && values[i].is_empty() {
+                s.focus = FIRST_ARG + i
+                break
+            }
+        }
+        return
+    }
+    let ok = match t.script() {
+        .Some(p) => run_script(expand_path(t.render(p.start, p.end, values, false, true)), t.argv(p.args, values), window ?? (Window.parse(l.window) ?? .Hidden), admin)
+        .None => s.open_link(t.fill(values), l.open_with)
+    }
+    s.started(ok)
+}
+
+fn State.run_item(mut s: State, item: Item, window: Option<Window>, admin: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if item.payload == CREATE {
+        s.link_form("New Quicklink", "create", Link { slug: "", name: "", link: "" })
+        return
+    }
+    if item.plugin == COMMANDS {
+        s.command(item.payload)
+        return
+    }
+    if item.plugin == LINKS {
+        if s.link(item.payload) is .Some(l) { s.run_link(l, window, admin) }
+        return
+    }
+    if is_script(item.payload) {
+        s.started(run_script(item.payload, [], window ?? .Hidden, admin))
+        return
+    }
+    for a in s.apps.clone() {
+        if a.id == item.payload {
+            s.started(start(if a.terminal { in_terminal(a.argv) } else { a.argv.clone() }, a.dir))
+            return
+        }
+    }
+}
+
+fn State.command(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.mode = .Search
+    match id {
+        "reload" => { s.load(true); let kept = s.notice.clone(); s.reset(); s.notice = kept }
+        "restart" => { s.restart = true; s.quit = true }
+        "quit" => s.quit = true
+        "config" | "config_folder" => {
+            if start(["xdg-open", if id == "config" { config_file() } else { config_dir() }], "") { s.hide() }
+            else { s.notice = "Could not open ${config_file()}" }
+        }
+        "startup" => s.toggle_startup()
+        "add_source" => s.open_form("Add Source Folder", "add_source", [("Folder", "")])
+        "sources" => s.show_listing(.Sources)
+        "hidden" => s.show_listing(.Hidden)
+        "manage" => s.show_listing(.Manage)
+        "clear_history" => {
+            s.history = Frecency {}
+            let ok = save(history_file(), FRECENCY_HEADER)
+            s.reset()
+            if !ok { s.notice = "Could not clear the history file" }
+        }
+        _ => {}
+    }
+}
+
+/// Flips `start_on_startup` and writes or removes the login entry to match.
+fn State.toggle_startup(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let on = !s.config.flag("general", "start_on_startup", false)
+    let path = "${std.sys.config_dir() ?? "."}/autostart/apex.desktop"
+    if on {
+        let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "apex" }
+        if !save(path, "[Desktop Entry]\nType=Application\nName=Apex\nExec=\"$me\" daemon\n") {
+            s.notice = "Could not write $path"
+            return
+        }
+    } else if exists(path) {
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { s.notice = "Could not remove $path"; return } }
+    }
+    s.edit_config(false) { t => with_key(t, "general", "start_on_startup", if on { "true" } else { "false" }) }
+    if s.notice.is_empty() { s.notice = if on { "Apex will start when you log in" } else { "Apex will not start when you log in" } }
+}
+
+// ---- actions and forms ----
+
+fn State.link_form(mut s: State, title: str, id: str, l: Link) {
+    s.open_form(title, id, [
+        ("Name", l.name.clone())
+        ("Link, path or script; {name} takes an argument", l.link.clone())
+        ("Open with (optional)", l.open_with.clone())
+        ("Script window: hidden, keep or close (optional)", l.window.clone())
+    ])
+}
+
+/// Hides or restores `keys`. The two commands that lead back here are never hidden.
+fn State.set_hidden(mut s: State, keys: Vec<str>, hide: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.mode = .Search
+    s.edit_config(false) { t =>
+        let out: Vec<str> = []
+        for k in Config.parse(t).list(HIDDEN) { if !keys.contains(k) { out.push(k.clone()) } }
+        if hide { for k in keys { if !protected(k) { out.push(k.clone()) } } }
+        out.sort()
+        with_list(t, HIDDEN, out)
+    }
+}
+
+fn State.act(mut s: State, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.selected >= s.rows.len() { return }
+    let item = s.rows[s.selected].clone()
+    let key = item.key()
+    match id {
+        "open" => s.run_item(item, .None, false)
+        "run_terminal" => s.run_item(item, .Some(.Keep), false)
+        "run_as_admin" => s.run_item(item, .None, true)
+        "reveal" => {
+            let file = item.payload.clone()
+            for a in s.apps { if a.id == item.payload { file = a.file.clone() } }
+            if start(["xdg-open", folder_of(file)], "") { s.hide() } else { s.started(false) }
+        }
+        "set_alias" => s.open_form("Alias for ${item.title}", "alias", [("A short name to type", item.badge.clone())])
+        "remove_alias" => {
+            s.mode = .Search
+            s.edit_config(false) { t => without_alias(t, item.payload) }
+        }
+        "edit" => if s.link(item.payload) is .Some(l) { s.link_form("Edit Quicklink", "edit", l) }
+        "delete" => {
+            s.mode = .Search
+            s.edit_config(false) { t => without_alias(without_section(t, "quicklinks.${item.payload}"), item.payload) }
+        }
+        "hide" => s.set_hidden([key], true)
+        "unhide" => s.set_hidden([key], false)
+        "toggle" => { let off = s.hidden.contains(key); s.set_hidden([key], !off) }
+        "source_off" => { let keys = s.section().1; s.set_hidden(keys, true) }
+        "source_on" => { let keys = s.section().1; s.set_hidden(keys, false) }
+        "remove_source" => {
+            s.mode = .Search
+            s.edit_config(true) { t =>
+                let out: Vec<str> = []
+                for p in Config.parse(t).list(SOURCES) { if p != item.payload { out.push(p.clone()) } }
+                with_list(t, SOURCES, out)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn State.submit(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let v: Vec<str> = []
+    for f in s.form { v.push(clean_value(f.value.value)) }
+    let payload = if s.selected < s.rows.len() { s.rows[s.selected].payload.clone() } else { "" }
+    match s.form_id {
+        "alias" => {
+            let name = clean_key(v[0])
+            s.done_form()
+            if !name.is_empty() { s.edit_config(false) { t => with_alias(t, name, payload) } }
+        }
+        "add_source" => {
+            if v[0].is_empty() || !is_dir(expand_path(v[0])) {
+                s.form_title = "Folder not found"
+                return
+            }
+            s.done_form()
+            s.edit_config(true) { t =>
+                let all = Config.parse(t).list(SOURCES)
+                if !all.contains(v[0]) { all.push(v[0].clone()) }
+                with_list(t, SOURCES, all)
+            }
+            s.reset()
+        }
+        _ => {
+            if v[1].is_empty() {
+                s.form_title = "Link is required"
+                return
+            }
+            let .Some(w) = Window.parse(v[3]) else {
+                s.form_title = "Script window must be hidden, keep or close"
+                return
+            }
+            let window = match w { .Hidden => "", .Keep => "keep", .Close => "close" }
+            let name = if v[0].is_empty() { v[1].clone() } else { v[0].clone() }
+            // An edit keeps its key, so history and aliases still point at it.
+            let slug = if s.form_id == "edit" { payload } else { s.free_slug(name) }
+            s.done_form()
+            s.edit_config(false) { t =>
+                with_section(t, "quicklinks.$slug", [("name", name.clone()), ("link", v[1].clone()), ("open_with", v[2].clone()), ("window", window.clone())])
+            }
+        }
+    }
+}
+
+fn State.done_form(mut s: State) {
+    s.mode = .Search
+    s.focus = QUERY
+}
+
+/// A config key for a new quicklink that no other one has.
+fn State.free_slug(s: State, name: str) -> str {
+    // A dot would start another table.
+    let base = clean_key(name).replace(".", "-")
+    if base.is_empty() { base = "link" }
+    let slug = base.clone()
+    let n: u64 = 2
+    while s.links.any({ l => l.slug == slug }) {
+        slug = "$base-$n"
+        n += 1
+    }
+    slug
+}
+
+// ---- messages ----
+
+pub fn State.update(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        .Edit { slot, change } => {
+            s.notice = ""
+            s.focus = slot
+            if slot == QUERY {
+                let before = s.query.value.clone()
+                let _ = s.query.apply_change(change)
+                if s.query.value != before { s.search() }
+            } else if slot >= FIRST_FORM {
+                if slot - FIRST_FORM < s.form.len() { let _ = s.form[slot - FIRST_FORM].value.apply_change(change) }
+            } else if slot - FIRST_ARG < s.arg_fields.len() {
+                let _ = s.arg_fields[slot - FIRST_ARG].apply_change(change)
+            }
+        }
+        .Move { by } => match s.mode {
+            .Search => s.move_by(by)
+            .Actions => {
+                let n = s.actions.len().to_i64()
+                s.action = ((s.action.to_i64() + by % n + n) % n).to_u64()
+            }
+            .Form => s.tab(by < 0)
+        }
+        .Jump { slot, end } => {
+            s.focus = slot
+            if slot == QUERY {
+                let at = if end { s.query.value.len() } else { 0 }
+                s.query.select(at, at)
+            } else {
+                let at = if end { s.arg_fields[slot - FIRST_ARG].value.len() } else { 0 }
+                s.arg_fields[slot - FIRST_ARG].select(at, at)
+            }
+        }
+        .Tab { back } => s.tab(back)
+        .Enter => match s.mode {
+            .Search => if s.listing is .Manage { s.act("toggle") } else if !(s.listing is .Sources) { s.act("open") }
+            .Actions => {
+                let id = s.actions[s.action].id.clone()
+                s.act(id)
+                // Whatever did not open a form is finished with the panel.
+                if s.mode is .Actions { s.mode = .Search }
+            }
+            .Form => s.submit()
+        }
+        .Back => s.back()
+        .Actions => match s.mode {
+            .Search => s.open_actions()
+            .Actions => s.mode = .Search
+            .Form => {}
+        }
+        .Hover { row, x, y } => {
+            // Opening under a resting pointer is not pointing at anything.
+            let moved = s.pointer is .Some(p) && (p.0 != x || p.1 != y)
+            s.pointer = .Some((x, y))
+            if moved && s.mode is .Search { s.select(row) }
+        }
+        .Click { row } => {
+            // A click outside a panel only closes it.
+            if !(s.mode is .Search) { s.mode = .Search; s.focus = QUERY; return }
+            s.select(row)
+            s.update(.Enter)
+        }
+        .HoverAction { at } => s.action = at
+        .ClickAction { at } => { s.action = at; s.update(.Enter) }
+        .Wheel { dy } => s.scroll_to(s.scroll + dy)
+        .Drag { to, down } => {
+            if down { s.dragging = true }
+            if s.dragging { s.scroll_to(to * s.max_scroll()) }
+        }
+        .Drop => s.dragging = false
+        .Focus { on } => {
+            s.focused = on
+            if on { s.had_focus = true }
+        }
+        .Unfocused => if s.visible && s.had_focus && !s.focused { s.hide() }
+        .Summon => {
+            if s.visible { s.hide(); return }
+            s.dark = prefers_dark(s.config)
+            s.visible = true
+            s.pointer = .None
+            s.search()
+        }
+    }
+}
+
+fn State.tab(mut s: State, back: bool) {
+    if s.mode is .Form {
+        let n = s.form.len()
+        let at = s.focus - FIRST_FORM
+        s.focus = FIRST_FORM + (if back { at + n - 1 } else { at + 1 }) % n
+    } else if s.mode is .Search && !s.args.is_empty() {
+        if back { if s.focus > QUERY { s.focus -= 1 } } else if s.focus < s.args.len() { s.focus += 1 }
+    }
+}
+
+/// `[appearance] theme`, else the desktop's own setting.
+pub fn prefers_dark(c: Config) -> bool needs { std.sys.Process } {
+    match std.text.lower(c.string("appearance", "theme") ?? "") {
+        "dark" => true
+        "light" => false
+        _ => {
+            let cmd = std.sys.command("gsettings")
+            cmd.args = ["get", "org.gnome.desktop.interface", "color-scheme"]
+            let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return true }
+            !out.stdout.contains("light") && !out.stdout.contains("default")
+        }
+    }
+}

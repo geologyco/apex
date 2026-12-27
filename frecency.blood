@@ -1,0 +1,81 @@
+/// Launch history: one decaying weight per entry captures both how often and how recently it
+/// was picked. Machine-local state, so it lives outside the (often git-tracked) config.
+namespace apex
+
+const HALF_LIFE_S: f64 = 1_209_600.0 // 14 days
+/// Largest bonus: beats one word-start bonus, stays far below an exact alias.
+const FRECENCY_WEIGHT: f64 = 40.0
+const HALF_BONUS_AT: f64 = 4.0
+const PRUNE_BELOW: f64 = 0.05
+const FRECENCY_HEADER: str = "# apex frecency - machine-local launch history, safe to delete\n"
+
+pub struct Launched { plugin: str, payload: str, weight: f64, last: i64 }
+
+pub struct Frecency { entries: Vec<Launched> = [] }
+
+fn Launched.decayed(e: Launched, now: i64) -> f64 {
+    // A clock that jumped backwards must not inflate.
+    let dt = std.num.max(now - e.last, 0).to_f64()
+    e.weight * std.f64.exp2(0.0 - dt / HALF_LIFE_S)
+}
+
+pub fn Frecency.bonus(f: Frecency, plugin: str, payload: str, now: i64) -> i64 {
+    for e in f.entries {
+        if e.payload == payload && e.plugin == plugin {
+            let w = e.decayed(now)
+            return (FRECENCY_WEIGHT * w / (w + HALF_BONUS_AT)).to_i64()
+        }
+    }
+    0
+}
+
+pub fn Frecency.record(mut f: Frecency, plugin: str, payload: str, now: i64) {
+    for e in mut f.entries {
+        if e.payload == payload && e.plugin == plugin {
+            e.weight = e.decayed(now) + 1.0
+            e.last = now
+            return
+        }
+    }
+    f.entries.push(Launched { plugin: plugin.clone(), payload: payload.clone(), weight: 1.0, last: now })
+}
+
+/// Best first; ties break on the payload so the order never shuffles.
+pub fn Frecency.ranked(f: Frecency, now: i64) -> Vec<Launched> {
+    let out = f.entries.clone()
+    out.sort_by({ a, b =>
+        let x = a.decayed(now)
+        let y = b.decayed(now)
+        if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { std.text.cmp(a.payload, b.payload) }
+    })
+    out
+}
+
+pub fn Frecency.parse(text: str) -> Frecency {
+    let f = Frecency {}
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        // The payload comes last, so a stray tab in it cannot shift the numbers.
+        let p = std.text.splitn(line, "\t", 4)
+        if p.len() != 4 || p[0].is_empty() || p[3].is_empty() { continue }
+        let milli = std.num.parse_u64(p[1]) ?? 0
+        let last = std.num.parse_i64(p[2]) ?? -1
+        if milli == 0 || last < 0 { continue }
+        f.entries.push(Launched { plugin: p[0].clone(), payload: p[3].clone(), weight: milli.to_f64() / 1000.0, last })
+    }
+    f
+}
+
+/// The file's text, without entries that have decayed to nothing.
+pub fn Frecency.to_text(f: Frecency, now: i64) -> str {
+    let lines: Vec<str> = []
+    for e in f.entries {
+        if e.decayed(now) >= PRUNE_BELOW {
+            lines.push("${e.plugin}\t${(e.weight * 1000.0).to_u64()}\t${e.last}\t${e.payload}\n")
+        }
+    }
+    lines.sort()
+    let out = FRECENCY_HEADER.clone()
+    for l in lines { out.push(l) }
+    out
+}

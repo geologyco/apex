@@ -1,0 +1,121 @@
+/// Starting things: apps, links and scripts, each detached so it outlives apex.
+namespace apex
+
+/// What a script's window does.
+@derive(Copy, Eq, Show)
+pub enum Window { Hidden, Keep, Close }
+
+/// A quicklink's `window` setting; `.None` for one apex cannot read.
+pub fn Window.parse(s: str) -> Option<Window> {
+    match std.text.lower(s.trim()) {
+        "" | "hidden" => .Some(.Hidden)
+        "keep" => .Some(.Keep)
+        "close" => .Some(.Close)
+        _ => .None
+    }
+}
+
+pub fn base_name(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { cut = i + 1 } }
+    path[cut..path.len()].clone()
+}
+
+/// The folder holding `path`, without a trailing separator.
+pub fn folder_of(path: str) -> str {
+    let n = path.len() - base_name(path).len()
+    if n <= 1 { path[0..n].clone() } else { path[0..n - 1].clone() }
+}
+
+priv fn extension(path: str) -> str {
+    let name = base_name(path)
+    let dot = name.rfind(".") catch { NotFound {} => return "" }
+    if dot == 0 { "" } else { std.text.lower(name[dot + 1..name.len()]) }
+}
+
+/// A file name without its extension.
+pub fn stem(path: str) -> str {
+    let name = base_name(path)
+    let ext = extension(path)
+    if ext.is_empty() { name.clone() } else { name[0..name.len() - ext.len() - 1].clone() }
+}
+
+/// The program that runs a script of this kind, or "" when it is not one.
+priv fn interpreter(path: str) -> str {
+    match extension(path) {
+        "sh" => "bash"
+        "py" | "pyw" => "python3"
+        "ps1" => "pwsh"
+        _ => ""
+    }
+}
+
+pub fn is_script(path: str) -> bool { !interpreter(path).is_empty() }
+
+priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .BinaryOnly) is .Some(_)
+}
+
+/// Starts `argv` in `dir` (empty for home) with no input. `setsid -f` hands it to init, so it
+/// outlives apex and never lingers as a zombie of ours.
+pub fn start(argv: Vec<str>, dir: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if argv.is_empty() || !installed(argv[0]) { return false }
+    let cmd = std.sys.command("setsid")
+    cmd.args.push("-f")
+    for a in argv { cmd.args.push(a.clone()) }
+    cmd.cwd = if dir.is_empty() { home() } else { dir.clone() }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status == std.sys.Exit.Code { code: 0 }
+}
+
+/// `argv` in a terminal window.
+pub fn in_terminal(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = std.sys.Env.var("TERMINAL") ?? ""
+    for t in [own, "xdg-terminal-exec", "ghostty", "kitty", "alacritty", "wezterm", "foot", "konsole", "gnome-terminal", "xterm"] {
+        if t.is_empty() || !installed(t) { continue }
+        out.push(t.clone())
+        match base_name(t) {
+            "xdg-terminal-exec" | "kitty" | "foot" => {}
+            "wezterm" => { out.push("start"); out.push("--") }
+            "gnome-terminal" => out.push("--")
+            _ => out.push("-e")
+        }
+        break
+    }
+    if out.is_empty() { return out }
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// The command that runs a script, or an empty one when nothing here can.
+pub fn script_command(path: str, args: Vec<str>, window: Window, admin: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let program = interpreter(path)
+    if program.is_empty() || !installed(program) { return [] }
+    let argv: Vec<str> = if admin { ["pkexec", program.clone()] } else { [program.clone()] }
+    if program == "pwsh" { argv.push("-NoProfile"); argv.push("-File") }
+    argv.push(path.clone())
+    for a in args { argv.push(a.clone()) }
+    match window {
+        .Hidden => argv
+        .Close => in_terminal(argv)
+        .Keep => {
+            // The words travel as "$@", so nothing in them is ever read as shell.
+            let kept: Vec<str> = ["sh", "-c", "\"$$@\"; exec \"$${SHELL:-sh}\"", "sh"]
+            for a in argv { kept.push(a.clone()) }
+            in_terminal(kept)
+        }
+    }
+}
+
+/// Runs a script from its own folder.
+pub fn run_script(path: str, args: Vec<str>, window: Window, admin: bool) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    start(script_command(path, args, window, admin), folder_of(path))
+}
+
+/// Opens a link or file with `program`, or with whatever handles it.
+pub fn open_link(target: str, program: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    start([if program.is_empty() { "xdg-open" } else { program.clone() }, target.clone()], "")
+}

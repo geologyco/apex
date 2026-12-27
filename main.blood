@@ -1,0 +1,91 @@
+/// `apex` shows the launcher, starting it if it is not running; `apex daemon` starts it hidden.
+namespace apex
+
+@derive(Copy, Eq) enum Win { Main }
+
+fn socket_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    "${if dir.is_empty() { home() } else { dir }}/apex.sock"
+}
+
+/// Whether an apex is already running; connecting to it is what summons it.
+fn summon_running() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix } {
+    let fd = std.sys.Unix.connect(socket_path()) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// Uploads the icons of the rows in view that have not been shown before.
+fn load_icons(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    if !r.is_open(.Main) { return }
+    let (first, end, _) = in_view(s)
+    let fresh = false
+    for i in first..end {
+        if !s.lines[i].heading.is_empty() { continue }
+        let name = s.rows[s.lines[i].row].icon.clone()
+        if s.icons.contains(name) { continue }
+        let px = load_icon(name)
+        let id = ui.ImageId.none()
+        let _ = r.with_window(.Main) { mut w => id = w.upload_image(px, ICON_PX.to_u64(), ICON_PX.to_u64()) }
+        s.icons.insert(name, id)
+        fresh = true
+    }
+    if fresh {
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let arg = std.sys.Env.arg(0) ?? ""
+        if summon_running() { return 0 }
+        // Nothing answered, so a socket still there was left by an apex that died.
+        std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
+        let listener = std.sys.Unix.listen_with_mode(socket_path(), 8, 384) catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("apex: cannot listen on ${socket_path()}")
+            return 1
+        } }
+        let s = State { listener: listener.borrow().raw_fd() }
+        s.load(true)
+        s.reset()
+        if arg != "daemon" { s.update(.Summon) }
+        let r = ui.app.Runner.open<Win, Msg>()
+        r.set_quit_policy(.Explicit)
+        while !s.quit && r.next(mut s,
+            { s, mut sh =>
+                sh.window_with(.Main, "Apex", ui.app.WindowSpec {
+                    kind: .FloatingPanel { size: ui.app.Size { w: WIN_W, h: WIN_H }, focus: .Activating, visible: s.visible }
+                    theme: if s.dark { .Dark } else { .Light }
+                })
+                sh.on_change({ i => Msg.Focus { on: i.focused } })
+                sh.on_close(.Back)
+                sh.fd(s.listener, .Summon)
+            },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds =>
+                if msg is .Summon {
+                    let peer = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => return }
+                    std.sys.Fs.close_quiet(move peer)
+                }
+                let refocus = false
+                if msg is .Focus { on } {
+                    refocus = on
+                    if !on { cmds.after(std.time.millis(120), .Unfocused) }
+                }
+                let was = (s.focus, s.mode, s.visible)
+                s.update(move msg)
+                if refocus || was != (s.focus, s.mode, s.visible) {
+                    cmds.focus(if s.mode is .Actions { ui.Id.none() } else { field_id(s.focus) })
+                }
+            }) { load_icons(mut r, mut s) }
+        r.close()
+        std.sys.Fs.close_quiet(move listener)
+        std.sys.Fs.remove(socket_path()) catch { std.sys.IoError { .. } => {} }
+        if s.restart {
+            let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 1 }
+            let _ = start([me], "")
+        }
+    }
+    0
+}

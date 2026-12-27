@@ -1,0 +1,59 @@
+/// Small fzy-style fuzzy matcher: bonuses for word starts, camelCase and consecutive runs,
+/// penalties for gaps, a leading offset and target length.
+namespace apex
+
+const WORD_START: i64 = 32
+const CAMEL: i64 = 24
+const CONSECUTIVE: i64 = 16
+const NEG: i64 = -1_000_000_000
+
+/// A name prepared for matching: case-folded characters and each one's word-start bonus.
+pub struct Folded { chars: Vec<u32>, bonus: Vec<i64> }
+
+pub fn fold(s: str) -> Folded {
+    let chars: Vec<u32> = []
+    let bonus: Vec<i64> = []
+    let prev: std.text.Char = std.text.Char(' ')
+    for c in s.chars() {
+        let low: u32 = std.text.lower_char(c)
+        let prev_low: u32 = std.text.lower_char(prev)
+        let prev_up: u32 = std.text.upper_char(prev)
+        let sep = prev == ' ' || prev == '-' || prev == '_' || prev == '.' || prev == '/' || prev == '\\' || prev == '(' || prev == '['
+        bonus.push(if sep { WORD_START } else if prev == prev_low && prev != prev_up && c != low { CAMEL } else { 0 })
+        chars.push(low)
+        prev = c
+    }
+    Folded { chars, bonus }
+}
+
+/// `.None` when `q` is not a subsequence of `t`.
+pub fn score(q: Folded, t: Folded) -> Option<i64> {
+    let qn = q.chars.len()
+    let tn = t.chars.len()
+    if qn == 0 || qn > tn { return .None }
+    // m: best score with this query char matched exactly at j; g: at some k <= j, gap-decayed.
+    let m = Vec.filled(tn, NEG)
+    let g = Vec.filled(tn, NEG)
+    for i in 0..qn {
+        let m_diag = NEG
+        let g_diag = NEG
+        for j in 0..tn {
+            let best = NEG
+            if t.chars[j] == q.chars[i] {
+                if i == 0 {
+                    best = t.bonus[j] - std.num.min(j.to_i64(), 8)
+                } else if j > 0 {
+                    best = std.num.max(g_diag + t.bonus[j], m_diag + std.num.max(CONSECUTIVE, t.bonus[j]))
+                }
+            }
+            m_diag = m[j]
+            g_diag = g[j]
+            m[j] = best
+            g[j] = if j == 0 { best } else { std.num.max(best, g[j - 1] - 1) }
+        }
+    }
+    let top = NEG
+    for x in m { top = std.num.max(top, x) }
+    if top <= NEG / 2 { return .None }
+    .Some(top - std.num.min((tn - qn).to_i64() / 4, 8))
+}

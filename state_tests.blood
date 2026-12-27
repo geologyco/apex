@@ -1,0 +1,177 @@
+namespace apex
+
+const CONFIG: str = """
+# mine
+[general]
+theme = 1
+
+[aliases]
+gh = "github"
+
+[quicklinks.github]
+name = 'Search GitHub'
+link = 'https://x.dev/{argument name="query"}/{argument name="lang" default="en"}'
+
+[quicklinks.docs]
+name = 'Docs'
+link = 'https://docs.dev'
+"""
+
+/// A state over a config in a folder of its own, with two programs.
+fn ready() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = save(config_file(), CONFIG)
+    let s = State {}
+    s.load(false)
+    s.apps = [App { id: "firefox.desktop", name: "Firefox" }, App { id: "files.desktop", name: "Files" }]
+    s.rebuild()
+    s.reset()
+    s
+}
+
+fn typed(mut s: State, text: str) needs { std.sys.Clock } {
+    s.query.set(text)
+    s.search()
+}
+
+fn titles(s: State) -> str {
+    let out: Vec<str> = []
+    for r in s.rows { out.push(r.title.clone()) }
+    std.text.join(out, ",")
+}
+
+/// This machine's environment, with config and history in a scratch folder.
+layer Scratch(move name: str): std.sys.Env needs { std.sys.Env } {
+    fn var(key: str) -> Option<str> {
+        if key == "XDG_CONFIG_HOME" || key == "XDG_STATE_HOME" { .Some("/tmp/apex-test-$name") } else { std.sys.Env.var(key) }
+    }
+    ..
+}
+
+test "an exact alias outranks every fuzzy match and its row takes arguments" {
+    provide { std.sys.Host, Scratch("1") } {
+        let s = ready()
+        typed(mut s, "gh")
+        assert s.rows[0].title == "Search GitHub" && s.rows[0].badge == "gh"
+        assert s.args.len() == 2 && s.alias_typed() && s.shows_args()
+        typed(mut s, "docs")
+        assert s.args.is_empty() && !s.shows_args()
+    }
+}
+
+test "the default list puts history first and repeats nothing" {
+    provide { std.sys.Host, Scratch("2") } {
+        let s = ready()
+        s.history = Frecency {}
+        s.history.record(LINKS, "docs", now_s())
+        s.history.record(SEARCH, "gone.desktop", now_s())
+        s.reset()
+        assert titles(s) == "Docs,Firefox,Files,Search GitHub"
+        assert s.lines[0].heading == "Suggestions" && s.lines[2].heading == "Commands"
+    }
+}
+
+test "hiding persists, is undone, and never hides the way back" {
+    provide { std.sys.Host, Scratch("3") } {
+        let s = ready()
+        s.set_hidden(["search/firefox.desktop", "commands/hidden"], true)
+        typed(mut s, "fire")
+        assert !titles(s).contains("Firefox")
+        s.show_listing(.Hidden)
+        assert titles(s) == "Firefox"
+        s.set_hidden(["search/firefox.desktop"], false)
+        assert std.sys.Fs.read_text(config_file())?.contains("# mine\n")
+        typed(mut s, "fire")
+        assert titles(s).contains("Firefox")
+    }
+}
+
+test "a quicklink edit keeps its key and a new one gets a free key" {
+    provide { std.sys.Host, Scratch("4") } {
+        let s = ready()
+        typed(mut s, "docs")
+        s.act("edit")
+        s.form[0].value.set("Docs 2.0")
+        s.submit()
+        assert s.link("docs") is .Some(l) && l.name == "Docs 2.0"
+        assert s.free_slug("Docs") == "docs-2" && s.free_slug("a.b") == "a-b" && s.free_slug("!") == "link"
+    }
+}
+
+test "deleting a quicklink takes its alias with it" {
+    provide { std.sys.Host, Scratch("5") } {
+        let s = ready()
+        typed(mut s, "gh")
+        s.act("delete")
+        assert s.link("github") is .None && s.config.aliases().is_empty()
+    }
+}
+
+test "Esc steps back one level at a time" {
+    provide { std.sys.Host, Scratch("6") } {
+        let s = ready()
+        s.visible = true
+        typed(mut s, "docs")
+        s.update(.Actions)
+        s.act("edit")
+        assert s.mode == .Form
+        s.update(.Back)
+        assert s.mode == .Actions
+        s.update(.Back)
+        assert s.mode == .Search && s.visible
+        s.update(.Back)
+        assert !s.visible
+    }
+}
+
+test "a missing required argument puts the caret there instead of opening" {
+    provide { std.sys.Host, Scratch("7") } {
+        let s = ready()
+        typed(mut s, "gh")
+        s.update(.Enter)
+        assert s.focus == FIRST_ARG && s.mode == .Search
+    }
+}
+
+test "a pointer resting where the window opens selects nothing until it moves" {
+    provide { std.sys.Host, Scratch("hover") } {
+        let s = ready()
+        s.update(.Hover { row: 1, x: 5.0, y: 5.0 })
+        s.update(.Hover { row: 1, x: 5.0, y: 5.0 })
+        assert s.selected == 0
+        s.update(.Hover { row: 1, x: 5.0, y: 6.0 })
+        assert s.selected == 1
+    }
+}
+
+test "moving stops at the ends and keeps the selection in view" {
+    provide { std.sys.Host, Scratch("8") } {
+        let s = ready()
+        for i in 0..40 { s.apps.push(App { id: "a$i", name: "App $i" }) }
+        s.rebuild()
+        s.reset()
+        s.update(.Move { by: -1 })
+        assert s.selected == 0 && s.scroll == 0.0
+        s.update(.Move { by: 1000 })
+        assert s.selected == s.rows.len() - 1 && s.scroll == s.max_scroll()
+        let (first, end, _) = in_view(s)
+        assert end == s.lines.len() && end - first <= 9
+    }
+}
+
+test "saving goes through a symlink and never over an unreadable config" {
+    provide { std.sys.Host, Scratch("9") } {
+        let s = ready()
+        let real = "${config_dir()}/real.toml"
+        std.sys.Fs.rename(config_file(), real)?
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", "real.toml", config_file()]
+        let _ = std.sys.Process.run_status(ln)?
+        s.set_hidden(["search/files.desktop"], true)
+        assert std.sys.Fs.read_text(real)?.contains("files.desktop")
+        assert std.sys.Fs.lstat(config_file())?.kind is .Symlink
+        std.sys.Fs.remove(config_file())?
+        std.sys.Fs.write(config_file(), [0x61u8, 0xFFu8])?
+        s.set_hidden(["search/firefox.desktop"], true)
+        assert std.sys.Fs.read(config_file())?.len() == 2 && !s.notice.is_empty()
+    }
+}

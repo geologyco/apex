@@ -1,0 +1,29 @@
+namespace apex
+
+test "a desktop entry reads its own group only" {
+    let d = DesktopFile.parse("[Desktop Entry]\nType=Application\nName=Foo\nExec=foo %U\n[Desktop Action new]\nName=Bar\nNoDisplay=true\n")
+    assert d.shown && d.name == "Foo" && d.exec == "foo %U"
+    assert !DesktopFile.parse("[Desktop Entry]\nType=Link\nName=x\n").shown
+}
+
+test "exec lines lose their quotes and field codes" {
+    assert std.text.join(exec_argv("\"/opt/My App/run\" --new-window %U", "x"), "|") == "/opt/My App/run|--new-window"
+    assert std.text.join(exec_argv("sh -c \"echo \\\"hi\\\" 100%%\" %f", "x"), "|") == "sh|-c|echo \"hi\" 100%"
+    assert std.text.join(exec_argv("foo --title %c", "My Foo"), "|") == "foo|--title|My Foo"
+}
+
+test "this system's icons and the drawn ones decode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert load_icon("!link").len() == 52 * 52 * 4
+        assert load_icon("no-such-icon-anywhere").len() == 52 * 52 * 4
+    }
+}
+
+test "drawn icons are not blank" {
+    for n in ["!link", "!folder", "!script", "!apex", ""] {
+        let ink: u64 = 0
+        let px = decode_icon(std.bytes.of_str(drawn_icon(n)), true)
+        for i in 0..px.len() / 4 { if px[i * 4 + 3] > 128 { ink += 1 } }
+        assert ink > 100
+    }
+}

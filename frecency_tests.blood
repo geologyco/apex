@@ -1,0 +1,27 @@
+namespace apex
+
+const T0: i64 = 1_700_000_000
+const DAY: i64 = 86_400
+
+test "recent and frequent launches earn more, up to a ceiling" {
+    let f = Frecency {}
+    assert f.bonus("search", "a", T0) == 0
+    f.record("search", "a", T0)
+    let one = f.bonus("search", "a", T0)
+    assert one > 0 && f.bonus("search", "a", T0 + 60 * DAY) < one
+    for _ in 0..500 { f.record("search", "a", T0) }
+    assert f.bonus("search", "a", T0) > one && f.bonus("search", "a", T0) <= 40
+    assert f.bonus("search", "a", T0 - DAY) <= 40
+    assert f.bonus("scripts", "a", T0) == 0
+}
+
+test "history survives the file and prunes what has faded" {
+    let f = Frecency {}
+    f.record("search", "tab\there", T0)
+    f.record("search", "b", T0)
+    f.record("search", "b", T0)
+    let g = Frecency.parse(f.to_text(T0))
+    assert g.ranked(T0)[0].payload == "b" && g.ranked(T0)[1].payload == "tab\there"
+    assert Frecency.parse(f.to_text(T0 + 400 * DAY)).entries.is_empty()
+    assert Frecency.parse("junk\nsearch\tx\t1\ta\nsearch\t0\t1\ta\n").entries.is_empty()
+}

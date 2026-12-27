@@ -1,0 +1,287 @@
+/// The placeholders in a quicklink: Raycast's `{argument name="q" default="x" | raw}` and
+/// apex's bare `{q}`, which the search bar turns into fields.
+namespace apex
+
+/// Each argument is a field in the search bar, which has room for three.
+const MAX_ARGS: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv enum Modifier { Raw, Encode, Trim, Upper, Lower }
+
+/// One argument: `required` unless some placeholder gives it a default.
+@derive(Eq, Show)
+pub struct Arg { name: str, required: bool, default: str = "" }
+
+/// A `{...}` at `start..end` of the link. `slot` is the argument it reads, or `.None` past
+/// `MAX_ARGS`, where it is left as written.
+priv struct Hole { start: u64, end: u64, slot: Option<u64>, mods: Vec<Modifier> }
+
+pub struct Template { link: str, holes: Vec<Hole> = [], args: Vec<Arg> = [] }
+
+/// Where a script link's path is, and where its arguments begin.
+@derive(Copy, Eq, Show)
+pub struct ScriptPart { start: u64, end: u64, args: u64 }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_guid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let c = s.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if (dash && c != '-') || (!dash && !hex) { return false }
+    }
+    true
+}
+
+/// Whether a link is a URI rather than a path. A drive letter is no scheme.
+pub fn is_uri(link: str) -> bool {
+    let at = link.find(":") catch { NotFound {} => return false }
+    if at < 2 { return false }
+    for i in 0..at {
+        let c = link.byte(i)
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !(alpha || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))) { return false }
+    }
+    true
+}
+
+pub fn percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Where the first `|` outside a quoted attribute is; a quote only opens straight after `=`.
+priv fn modifiers_at(s: str) -> u64 {
+    let quote: u8 = 0
+    let prev: u8 = ' '
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } }
+        else if (c == '"' || c == '\'') && prev == '=' { quote = c }
+        else if c == '|' { return i }
+        if !is_space(c) { prev = c }
+    }
+    s.len()
+}
+
+/// The value of `key` among `key=value` attributes, quoted either way or bare.
+priv fn attribute(s: str, key: str) -> Option<str> {
+    let at: u64 = 0
+    while at < s.len() {
+        let eq = s.find_from("=", at) catch { NotFound {} => return .None }
+        let k = eq
+        while k > at && !is_space(s.byte(k - 1)) { k -= 1 }
+        let v = eq + 1
+        while v < s.len() && is_space(s.byte(v)) { v += 1 }
+        let end = v
+        let next = v
+        if v < s.len() && (s.byte(v) == '"' || s.byte(v) == '\'') {
+            v += 1
+            end = v
+            while end < s.len() && s.byte(end) != s.byte(v - 1) { end += 1 }
+            next = std.num.min(end + 1, s.len())
+        } else {
+            while end < s.len() && !is_space(s.byte(end)) { end += 1 }
+            next = end
+        }
+        if std.text.eq_ignore_ascii_case(s[k..eq], key) { return .Some(s[v..end].clone()) }
+        at = next
+    }
+    .None
+}
+
+priv fn modifiers(s: str) -> Vec<Modifier> {
+    let out: Vec<Modifier> = []
+    for part in s.split("|") {
+        // One apex does not know is ignored: a link written for Raycast still opens.
+        match std.text.lower(part.trim()) {
+            "raw" => out.push(.Raw)
+            "percent-encode" => out.push(.Encode)
+            "trim" => out.push(.Trim)
+            "uppercase" => out.push(.Upper)
+            "lowercase" => out.push(.Lower)
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn Template.parse(link: str) -> Template {
+    let t = Template { link: link.clone() }
+    // Unnamed arguments never share a field; named ones do.
+    let named: Vec<bool> = []
+    let open: Option<u64> = .None
+    for i in 0..link.len() {
+        let c = link.byte(i)
+        if c == '{' { open = .Some(i) }
+        if c != '}' { continue }
+        let .Some(start) = open else { continue }
+        open = .None
+        let inner = link[start + 1..i]
+        let bar = modifiers_at(inner)
+        let head = inner[0..bar].trim()
+        let word = head
+        let attrs = ""
+        let cut = std.text.find_byte_from(head, 0, { b => is_space(b) })
+        if cut is .Some(at) {
+            word = head[0..at]
+            attrs = head[at..head.len()]
+        }
+        let name: Option<str> = .None
+        let default: Option<str> = .None
+        if std.text.eq_ignore_ascii_case(word, "argument") {
+            name = attribute(attrs, "name")
+            default = attribute(attrs, "default")
+        } else if is_guid(head) {
+            continue // shell:::{...} is a folder, not a question
+        } else {
+            name = .Some(head.clone())
+        }
+        let slot: Option<u64> = .None
+        if name is .Some(n) {
+            for k in 0..t.args.len() {
+                if named[k] && t.args[k].name == (if n.is_empty() { "query" } else { n }) { slot = .Some(k) }
+            }
+        }
+        if slot is .None && t.args.len() < MAX_ARGS {
+            named.push(name is .Some(_))
+            let shown = name ?? ""
+            t.args.push(Arg { name: if shown.is_empty() { "query" } else { shown.clone() }, required: true })
+            slot = .Some(t.args.len() - 1)
+        }
+        // The first default given wins.
+        if slot is .Some(k) && default is .Some(d) {
+            if t.args[k].required {
+                t.args[k].required = false
+                t.args[k].default = d.clone()
+            }
+        }
+        let mods: Vec<Modifier> = if bar < inner.len() { modifiers(inner[bar + 1..inner.len()]) } else { [] }
+        t.holes.push(Hole { start, end: i + 1, slot, mods })
+    }
+    t
+}
+
+/// Whether `values` leaves a required argument empty.
+pub fn Template.missing(t: Template, values: Vec<str>) -> bool {
+    for i in 0..t.args.len() {
+        if t.args[i].required && (i >= values.len() || values[i].is_empty()) { return true }
+    }
+    false
+}
+
+priv fn Template.value(t: Template, h: Hole, slot: u64, values: Vec<str>, url: bool) -> str {
+    let out = if slot < values.len() && !values[slot].is_empty() { values[slot].clone() } else { t.args[slot].default.clone() }
+    let done = !url
+    for m in h.mods {
+        match m {
+            .Raw => done = true
+            .Encode => { out = percent_encode(out); done = true }
+            .Trim => out = out.trim()
+            .Upper => out = std.text.upper(out)
+            .Lower => out = std.text.lower(out)
+        }
+    }
+    if done { out } else { percent_encode(out) }
+}
+
+/// `from..to` of the link filled in. `expand` expands `~` and `%NAME%` in the link's own text,
+/// never in a typed value.
+pub fn Template.render(t: Template, from: u64, to: u64, values: Vec<str>, url: bool, expand: bool) -> str needs { std.sys.Env } {
+    let out = ""
+    let at = from
+    for h in t.holes {
+        if h.start < from || h.end > to { continue }
+        let .Some(slot) = h.slot else { continue }
+        out.push(t.literal(at, h.start, at == from, expand))
+        out.push(t.value(h, slot, values, url))
+        at = h.end
+    }
+    out.push(t.literal(at, to, at == from, expand))
+    out
+}
+
+priv fn Template.literal(t: Template, from: u64, to: u64, first: bool, expand: bool) -> str needs { std.sys.Env } {
+    let text = "${t.link[from..to]}"
+    if !expand { return text }
+    if first { expand_env(expand_home(text)) } else { expand_env(text) }
+}
+
+/// The whole link filled in: percent-encoded for a URL, `~` and variables expanded for a path.
+pub fn Template.fill(t: Template, values: Vec<str>) -> str needs { std.sys.Env } {
+    t.render(0, t.link.len(), values, t.link.contains("://"), !is_uri(t.link))
+}
+
+/// The script a link runs: the path up to the first word ending in a script's extension, so it
+/// needs no quotes even with spaces in it.
+pub fn Template.script(t: Template) -> Option<ScriptPart> {
+    let n = t.link.len()
+    if is_uri(t.link) || n == 0 { return .None }
+    if t.link.byte(0) == '"' {
+        let end = t.link.find_from("\"", 1) catch { NotFound {} => return .None }
+        return if is_script(t.link[1..end]) { .Some(ScriptPart { start: 1, end, args: end + 1 }) } else { .None }
+    }
+    for i in 1..=n {
+        if (i == n || is_space(t.link.byte(i))) && is_script(t.link[0..i]) {
+            return .Some(ScriptPart { start: 0, end: i, args: i })
+        }
+    }
+    .None
+}
+
+/// The link from `from` on as arguments, split at spaces outside double quotes. A typed value
+/// always stays one argument.
+pub fn Template.argv(t: Template, from: u64, values: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let arg = ""
+    let text = std.bytes.Bytes.new()
+    let begun = false
+    let quoted = false
+    let i = from
+    while i < t.link.len() {
+        let hole = t.holes.find_index({ h => h.start == i })
+        if hole is .Some(k) {
+            arg.push(expand_env(text.to_str() ?? ""))
+            text.clear()
+            match t.holes[k].slot {
+                .Some(slot) => arg.push(t.value(t.holes[k], slot, values, false))
+                .None => arg.push(t.link[i..t.holes[k].end])
+            }
+            begun = true
+            i = t.holes[k].end
+            continue
+        }
+        let c = t.link.byte(i)
+        i += 1
+        if is_space(c) && !quoted {
+            if begun {
+                arg.push(expand_env(text.to_str() ?? ""))
+                text.clear()
+                out.push(arg)
+                arg = ""
+                begun = false
+            }
+            continue
+        }
+        begun = true
+        if c == '"' { quoted = !quoted } else { text.push_byte(c) }
+    }
+    if begun {
+        arg.push(expand_env(text.to_str() ?? ""))
+        out.push(arg)
+    }
+    out
+}

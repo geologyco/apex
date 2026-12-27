@@ -1,0 +1,483 @@
+/// What apex knows and shows: the catalogue of everything it can run, the rows for the current
+/// query, and which field or panel has the keyboard.
+namespace apex
+
+const SEARCH: str = "search"
+const LINKS: str = "quicklinks"
+const COMMANDS: str = "commands"
+/// Owner of rows that describe apex's own configuration, which nothing can run.
+const SHELL: str = "__shell"
+const CREATE: str = "!create"
+
+const ALIAS_BOOST: i64 = 2000
+/// How much a match on a command's hidden synonyms is docked against one on its label.
+const KEYWORD_PENALTY: i64 = 12
+const MAX_RESULTS: u64 = 400
+const MAX_SUGGESTIONS: u64 = 5
+
+pub const ROW_H: f32 = 44.0
+pub const HEADER_H: f32 = 26.0
+/// Eight rows.
+pub const LIST_H: f32 = 352.0
+
+/// Text fields by number: the query, then the selected row's arguments, then a form's fields.
+pub const QUERY: u64 = 0
+pub const FIRST_ARG: u64 = 1
+pub const FIRST_FORM: u64 = 10
+
+/// `plugin` and `payload` name a row for good: history, aliases and hiding all key on them.
+pub struct Item { plugin: str, payload: str, title: str, icon: str, category: str = "", subtitle: str = "", badge: str = "" }
+
+/// `alt` is a command's label with its synonyms; `listed` puts the entry in the default list.
+priv struct Entry { item: Item, label: Folded, alt: Option<Folded> = .None, listed: bool = true }
+
+pub struct Action { id: str, label: str }
+
+pub struct FormField { label: str, value: ui.TextField = ui.TextField {} }
+
+/// A line of the list: a heading, or row `row`.
+pub struct Line { heading: str = "", row: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Search, Actions, Form }
+
+/// Which catalogue the list shows: everything, or one of the views that manage it.
+@derive(Copy, Eq, Show)
+pub enum Listing { Normal, Hidden, Sources, Manage }
+
+pub struct State {
+    config: Config = Config {}
+    history: Frecency = Frecency {}
+    apps: Vec<App> = []
+    scripts: Vec<App> = []
+    links: Vec<Link> = []
+    catalogue: Vec<Entry> = []
+    hidden: Set<str> = Set.new<str>()
+
+    mode: Mode = .Search
+    listing: Listing = .Normal
+    query: ui.TextField = ui.TextField {}
+    args: Vec<Arg> = []
+    arg_fields: Vec<ui.TextField> = []
+    args_of: str = ""
+    focus: u64 = QUERY
+
+    rows: Vec<Item> = []
+    lines: Vec<Line> = []
+    selected: u64 = 0
+    scroll: f32 = 0.0
+
+    actions: Vec<Action> = []
+    action: u64 = 0
+    /// The form was opened from the actions panel, so Esc goes back there.
+    form_back: bool = false
+    form_title: str = ""
+    form_id: str = ""
+    form: Vec<FormField> = []
+    /// Why the last thing did not work, in the bottom bar until the next key.
+    notice: str = ""
+
+    dark: bool = true
+    visible: bool = false
+    focused: bool = false
+    had_focus: bool = false
+    quit: bool = false
+    restart: bool = false
+    dragging: bool = false
+    /// Where the pointer was last seen over a row since the window came up.
+    pointer: Option<(f32, f32)> = .None
+    listener: i32 = -1
+    icons: Map<str, ui.ImageId> = Map.new<str, ui.ImageId>()
+}
+
+pub fn Item.key(i: Item) -> str { "${i.plugin}/${i.payload}" }
+
+pub fn Line.height(l: Line) -> f32 { if l.heading.is_empty() { ROW_H } else { HEADER_H } }
+
+/// The commands that open the Hidden and Sources views, which are the way back from hiding.
+priv fn protected(key: str) -> bool { key == "commands/manage" || key == "commands/hidden" }
+
+// ---- catalogue ----
+
+fn State.badge(s: State, target: str) -> str {
+    for r in s.config.aliases() { if std.text.eq_ignore_ascii_case(r.target, target) { return r.name.clone() } }
+    ""
+}
+
+fn State.add(mut s: State, plugin: str, payload: str, title: str, subtitle: str, icon: str) {
+    let item = Item {
+        plugin: plugin.clone(), payload: payload.clone(), title: title.clone(), icon: icon.clone()
+        subtitle: subtitle.clone(), badge: s.badge(payload)
+    }
+    s.catalogue.push(Entry { item, label: fold(title) })
+}
+
+/// Rebuilds everything that follows from the config and the scanned programs.
+pub fn State.rebuild(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.links = s.config.links()
+    s.hidden = Set.new<str>()
+    for k in s.config.list(HIDDEN) { let _ = s.hidden.insert(k.clone()) }
+    s.catalogue = []
+    if s.config.flag("plugins", SEARCH, true) {
+        for a in s.apps.clone() { s.add(SEARCH, a.id, a.name, "Application", a.icon) }
+    }
+    if s.config.flag("plugins", LINKS, true) {
+        for l in s.links.clone() {
+            let icon = if l.link.contains("://") { "!link" } else if is_dir(expand_path(l.link)) { "!folder" } else { "!script" }
+            s.add(LINKS, l.slug, l.name, "Quicklink", icon)
+        }
+        s.add(LINKS, CREATE, "Create Quicklink", "Command", "!link")
+        s.catalogue[s.catalogue.len() - 1].listed = false
+    }
+    if s.config.flag("plugins", SCRIPTS, true) {
+        for a in s.scripts.clone() { s.add(SCRIPTS, a.id, a.name, "Script", "!script") }
+    }
+    if s.config.flag("plugins", COMMANDS, true) {
+        for c in [
+            ("reload", "Reload", "refresh rescan reindex"),
+            ("restart", "Restart", "relaunch"),
+            ("quit", "Quit", "exit close kill"),
+            ("config", "Open Config", "settings toml preferences edit"),
+            ("config_folder", "Open Config Folder", "directory"),
+            ("startup", "Toggle Start at Login", "startup autostart boot signin"),
+            ("add_source", "Add Source Folder", "index scan portable tools directory"),
+            ("sources", "Manage Source Folders", "remove delete indexed directory folders"),
+            ("hidden", "Manage Hidden Entries", "unhide restore show excluded"),
+            ("manage", "Sources & Commands", "extensions plugins manage enable disable toggle on off catalogue"),
+            ("clear_history", "Clear Launch History", "frecency reset forget ranking"),
+        ] {
+            let item = Item { plugin: COMMANDS, payload: c.0.clone(), title: c.1.clone(), icon: "!apex", category: "Apex", subtitle: "Command" }
+            s.catalogue.push(Entry { item, label: fold("Apex: ${c.1}"), alt: .Some(fold("Apex: ${c.1} ${c.2}")), listed: false })
+        }
+    }
+}
+
+// ---- the list ----
+
+fn State.find(s: State, key: str) -> Option<Item> {
+    for e in s.catalogue { if e.item.key() == key { return .Some(e.item.clone()) } }
+    .None
+}
+
+fn State.heading(mut s: State, text: str) { s.lines.push(Line { heading: text.clone() }) }
+
+fn State.row(mut s: State, item: Item) {
+    s.rows.push(item.clone())
+    s.lines.push(Line { row: s.rows.len() - 1 })
+}
+
+/// Rebuilds the list for the query, with the top row selected.
+fn State.fill(mut s: State, now: i64) {
+    s.rows = []
+    s.lines = []
+    s.selected = 0
+    s.scroll = 0.0
+    if !s.query.value.is_empty() { s.listing = .Normal }
+    match s.listing {
+        .Hidden => {
+            s.heading("Hidden")
+            for k in s.config.list(HIDDEN) { if s.find(k) is .Some(item) { s.row(item) } }
+        }
+        .Sources => {
+            s.heading("Source folders")
+            for path in s.config.list(SOURCES) {
+                s.row(Item { plugin: SHELL, payload: path.clone(), title: base_name(trim_slash(path)), icon: "!folder", subtitle: "Source folder" })
+            }
+        }
+        .Manage => s.fill_manage()
+        .Normal => if s.query.value.is_empty() { s.fill_default(now) } else { s.fill_matches(now) }
+    }
+    if s.rows.is_empty() { s.lines = [] }
+}
+
+fn State.fill_default(mut s: State, now: i64) {
+    let placed = Set.new<str>()
+    for e in s.history.ranked(now) {
+        if s.rows.len() == MAX_SUGGESTIONS { break }
+        let key = "${e.plugin}/${e.payload}"
+        if s.hidden.contains(key) { continue }
+        if s.find(key) is .Some(item) {
+            if s.rows.is_empty() { s.heading("Suggestions") }
+            s.row(item)
+            let _ = placed.insert(key)
+        }
+    }
+    let first = true
+    for i in 0..s.catalogue.len() {
+        if s.rows.len() == MAX_RESULTS { break }
+        let key = s.catalogue[i].item.key()
+        if !s.catalogue[i].listed || s.hidden.contains(key) || placed.contains(key) { continue }
+        if first { s.heading("Commands") }
+        first = false
+        let item = s.catalogue[i].item.clone()
+        s.row(item)
+    }
+}
+
+fn State.fill_matches(mut s: State, now: i64) {
+    let q = fold(s.query.value)
+    let typed = std.text.lower(s.query.value)
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..s.catalogue.len() {
+        let hit = score(q, s.catalogue[i].label)
+        if s.catalogue[i].alt is .Some(alt) {
+            if score(q, alt) is .Some(n) { hit = .Some(std.num.max(hit ?? NEG, n - KEYWORD_PENALTY)) }
+        }
+        if !s.catalogue[i].item.badge.is_empty() && s.catalogue[i].item.badge == typed { hit = .Some((hit ?? 0) + ALIAS_BOOST) }
+        let .Some(n) = hit else { continue }
+        if s.hidden.contains(s.catalogue[i].item.key()) { continue }
+        hits.push((n + s.history.bonus(s.catalogue[i].item.plugin, s.catalogue[i].item.payload, now), i))
+    }
+    hits.sort_by({ a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else {
+            std.text.cmp(s.catalogue[a.1].item.title, s.catalogue[b.1].item.title)
+        }
+    })
+    for h in hits {
+        if s.rows.len() == MAX_RESULTS { break }
+        let item = s.catalogue[h.1].item.clone()
+        s.row(item)
+    }
+}
+
+/// Where a row is listed in the sources view.
+fn State.source_of(s: State, i: Item, folders: Vec<str>) -> str {
+    match i.plugin {
+        "commands" => "Apex Commands"
+        "quicklinks" => "Quicklinks"
+        "scripts" => "Scripts"
+        _ => {
+            for f in folders { if folder_of(i.payload) == f { return "Folder: ${base_name(f)}" } }
+            "Applications"
+        }
+    }
+}
+
+/// Every source and its items, each marked on or off.
+fn State.fill_manage(mut s: State) {
+    let folders: Vec<str> = []
+    for a in s.apps { if a.id.starts_with("/") && !folders.contains(a.dir) { folders.push(a.dir.clone()) } }
+    let groups: Vec<str> = ["Apex Commands", "Quicklinks", "Scripts"]
+    for f in folders { groups.push("Folder: ${base_name(f)}") }
+    groups.push("Applications")
+    for g in groups {
+        let first = true
+        for i in 0..s.catalogue.len() {
+            let item = s.catalogue[i].item.clone()
+            if item.payload == CREATE || protected(item.key()) || s.source_of(item, folders) != g { continue }
+            if first { s.heading(g) }
+            first = false
+            item.subtitle = if s.hidden.contains(item.key()) { "Off" } else { "On" }
+            s.row(item)
+        }
+    }
+}
+
+/// The rows under the same heading as the selected one.
+fn State.section(s: State) -> (str, Vec<str>) {
+    let title = ""
+    let keys: Vec<str> = []
+    let found = false
+    for l in s.lines {
+        if !l.heading.is_empty() {
+            if found { break }
+            title = l.heading.clone()
+            keys = []
+        } else {
+            keys.push(s.rows[l.row].key())
+            if l.row == s.selected { found = true }
+        }
+    }
+    (title, keys)
+}
+
+pub fn State.max_scroll(s: State) -> f32 {
+    let total: f32 = 0.0
+    for l in s.lines { total += l.height() }
+    std.num.max(total - LIST_H, 0.0)
+}
+
+pub fn State.scroll_to(mut s: State, y: f32) { s.scroll = std.num.clamp(y, 0.0, s.max_scroll()) }
+
+/// Scrolls so the selected row, and the heading it starts, are in view.
+fn State.reveal(mut s: State) {
+    let y: f32 = 0.0
+    let head: f32 = 0.0
+    for l in s.lines {
+        if l.heading.is_empty() {
+            if l.row == s.selected {
+                if y - head < s.scroll { s.scroll = y - head }
+                if y + ROW_H > s.scroll + LIST_H { s.scroll = y + ROW_H - LIST_H }
+                break
+            }
+            head = 0.0
+        } else { head = HEADER_H }
+        y += l.height()
+    }
+    s.scroll_to(s.scroll)
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Rebuilds the list and picks the top row.
+pub fn State.search(mut s: State) needs { std.sys.Clock } {
+    s.fill(now_s())
+    s.sync_args()
+}
+
+/// Rebuilds the list, staying on the same row where there still is one.
+fn State.requery(mut s: State) needs { std.sys.Clock } {
+    let keep = s.selected
+    let scroll = s.scroll
+    s.fill(now_s())
+    s.selected = if s.rows.is_empty() { 0 } else { std.num.min(keep, s.rows.len() - 1) }
+    s.scroll = scroll
+    s.reveal()
+    s.sync_args()
+}
+
+fn State.select(mut s: State, row: u64) {
+    if row >= s.rows.len() || row == s.selected { return }
+    s.selected = row
+    s.sync_args()
+}
+
+fn State.move_by(mut s: State, delta: i64) {
+    if s.rows.is_empty() { return }
+    let last = s.rows.len().to_i64() - 1
+    s.select(std.num.clamp(s.selected.to_i64() + delta, 0, last).to_u64())
+    s.reveal()
+}
+
+// ---- arguments ----
+
+fn State.link(s: State, slug: str) -> Option<Link> {
+    for l in s.links { if l.slug == slug { return .Some(l.clone()) } }
+    .None
+}
+
+/// Points the argument fields at the selected row. While that and what it asks for stay the
+/// same nothing changes, so typed values survive an edit to the query.
+fn State.sync_args(mut s: State) {
+    let owner = ""
+    let args: Vec<Arg> = []
+    if !(s.listing is .Manage) && s.selected < s.rows.len() && s.rows[s.selected].plugin == LINKS {
+        owner = s.rows[s.selected].payload.clone()
+        if s.link(owner) is .Some(l) { args = Template.parse(l.link).args }
+    }
+    if owner == s.args_of && args == s.args { return }
+    s.arg_fields = []
+    for _ in 0..args.len() { s.arg_fields.push(ui.TextField {}) }
+    s.args = args
+    s.args_of = owner
+    if s.focus < FIRST_FORM { s.focus = QUERY }
+}
+
+pub fn State.arg_values(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.arg_fields { out.push(f.value.trim()) }
+    out
+}
+
+/// Whether to show the argument fields: always but for an untouched, empty query.
+pub fn State.shows_args(s: State) -> bool {
+    !s.args.is_empty() && (!s.query.value.is_empty() || s.focus != QUERY || s.arg_fields.any({ f => !f.value.is_empty() }))
+}
+
+/// Whether the query is exactly the selected row's alias, so Space goes on to its argument.
+pub fn State.alias_typed(s: State) -> bool {
+    s.selected < s.rows.len() && !s.args.is_empty() && !s.rows[s.selected].badge.is_empty()
+        && s.rows[s.selected].badge == std.text.lower(s.query.value)
+}
+
+// ---- modes ----
+
+/// Back to an empty query and the default list, as every summon starts.
+pub fn State.reset(mut s: State) needs { std.sys.Clock } {
+    s.mode = .Search
+    s.listing = .Normal
+    s.args_of = ""
+    s.args = []
+    s.arg_fields = []
+    s.focus = QUERY
+    s.notice = ""
+    s.query.set("")
+    s.search()
+}
+
+fn State.hide(mut s: State) needs { std.sys.Clock } {
+    s.visible = false
+    s.had_focus = false
+    s.reset()
+}
+
+fn State.show_listing(mut s: State, l: Listing) needs { std.sys.Clock } {
+    s.reset()
+    s.listing = l
+    s.search()
+}
+
+fn State.open_form(mut s: State, title: str, id: str, fields: Vec<(str, str)>) {
+    s.form_back = s.mode is .Actions || (s.mode is .Form && s.form_back)
+    s.mode = .Form
+    s.form_title = title.clone()
+    s.form_id = id.clone()
+    s.form = []
+    for f in fields {
+        let value = ui.TextField {}
+        value.set(f.1)
+        value.select(f.1.len(), f.1.len())
+        s.form.push(FormField { label: f.0.clone(), value })
+    }
+    s.focus = FIRST_FORM
+}
+
+/// Esc: one level back.
+fn State.back(mut s: State) needs { std.sys.Clock } {
+    match s.mode {
+        .Form => {
+            s.mode = if s.form_back { .Actions } else { .Search }
+            s.focus = QUERY
+        }
+        .Actions => s.mode = .Search
+        .Search => if s.focus != QUERY { s.focus = QUERY } else { s.hide() }
+    }
+}
+
+fn State.add_action(mut s: State, id: str, label: str) { s.actions.push(Action { id: id.clone(), label: label.clone() }) }
+
+fn State.open_actions(mut s: State) {
+    if s.selected >= s.rows.len() { return }
+    let item = s.rows[s.selected].clone()
+    s.actions = []
+    s.action = 0
+    s.mode = .Actions
+    if s.listing is .Manage {
+        let source = s.section().0
+        s.add_action("toggle", if s.hidden.contains(item.key()) { "Turn On" } else { "Turn Off" })
+        s.add_action("source_off", "Turn Off All in $source")
+        s.add_action("source_on", "Turn On All in $source")
+        return
+    }
+    let script = item.plugin == SCRIPTS || (item.plugin == SEARCH && is_script(item.payload))
+    if s.link(item.payload) is .Some(l) && item.plugin == LINKS { script = Template.parse(l.link).script() is .Some(_) }
+    if item.plugin != SHELL { s.add_action("open", if script || item.plugin == COMMANDS { "Run" } else { "Open" }) }
+    if script {
+        s.add_action("run_terminal", "Run in Terminal")
+        s.add_action("run_as_admin", "Run as Administrator")
+    }
+    if item.plugin == SEARCH || item.plugin == SCRIPTS { s.add_action("reveal", "Show in File Manager") }
+    if item.plugin == LINKS && item.payload != CREATE {
+        s.add_action("edit", "Edit Quicklink…")
+        s.add_action("delete", "Delete Quicklink")
+    }
+    if item.plugin != SHELL && item.plugin != COMMANDS && item.payload != CREATE {
+        if !item.badge.is_empty() { s.add_action("remove_alias", "Remove Alias “${item.badge}”") }
+        s.add_action("set_alias", "Set Alias…")
+    }
+    match s.listing {
+        .Hidden => s.add_action("unhide", "Unhide")
+        .Sources => s.add_action("remove_source", "Remove Source Folder")
+        _ => if !protected(item.key()) { s.add_action("hide", "Hide from Apex") }
+    }
+}

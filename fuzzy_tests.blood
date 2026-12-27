@@ -1,0 +1,21 @@
+namespace apex
+
+priv fn sc(q: str, t: str) -> i64 { score(fold(q), fold(t)) ?? NEG }
+
+test "a non-subsequence does not match" {
+    assert sc("xyz", "Notepad") == NEG
+    assert sc("notepadd", "Notepad") == NEG
+    assert sc("", "Notepad") == NEG
+}
+
+test "matching ignores case" {
+    assert sc("NOTE", "Notepad") == sc("note", "Notepad")
+    assert sc("vsc", "Visual Studio Code") > 0
+}
+
+test "prefixes, word starts and short names rank first" {
+    assert sc("note", "Notepad") > sc("note", "OneNote")
+    assert sc("vs", "Visual Studio") > sc("vs", "Avast")
+    assert sc("term", "Terminal") > sc("term", "Terminal Preview Edition")
+    assert sc("gc", "Google Chrome") > sc("gc", "Logcat")
+}
