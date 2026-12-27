@@ -17,6 +17,8 @@ fn c(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
 
 /// The toolkit blends in linear light, where a little white over a dark window goes a long way and
 /// black over a light one does not, hence the lopsided alphas.
+/// Over a white desktop anything faint in the light theme comes out plain white, so the selected row
+/// has a gray of its own, dark enough to still show over a black one.
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
@@ -27,7 +29,7 @@ fn palette(dark: bool) -> Palette {
     } else {
         Palette {
             bg: c(0xF6F6F8, 1.0), text: c(0x1B1B1F, 1.0), dim: c(0x1B1B1F, 0.75), faint: c(0x000000, 0.17)
-            select: c(0x000000, 0.14), panel: c(0xF0F0F3, 0.98), badge: c(0x000000, 0.18), badge_edge: c(0x000000, 0.28)
+            select: c(0x9A9AA2, 0.70), panel: c(0xF0F0F3, 0.98), badge: c(0x000000, 0.18), badge_edge: c(0x000000, 0.28)
             badge_text: c(0x1B1B1F, 0.88), border: c(0x000000, 0.28), thumb: c(0x000000, 0.65)
         }
     }
