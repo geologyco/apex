@@ -302,7 +302,8 @@ const LIGHT: Palette = Palette {
     text: rgba(0x1B1B1F, 1.0),
     dim: rgba(0x1B1B1F, 0.50),
     faint: rgba(0x000000, 0.09),
-    select: rgba(0x000000, 0.07),
+    // A gray of its own rather than a faint black, which was lost over white.
+    select: rgba(0x9A9AA2, 0.70),
     panel: rgba(0xF0F0F3, 0.96),
     badge_bg: rgba(0x000000, 0.09),
     badge_fg: rgba(0x1B1B1F, 0.70),
