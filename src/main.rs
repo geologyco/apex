@@ -21,13 +21,25 @@ mod config;
 mod editor;
 mod frecency;
 mod fuzzy;
-mod icon;
-mod launch;
 mod plugin;
 mod plugins;
 mod render;
+
+// What each system does its own way: Windows' here in `src`, Linux's in
+// `src/linux`, the same names in both.
+#[cfg_attr(not(windows), path = "linux/apps.rs")]
+mod apps;
+#[cfg_attr(not(windows), path = "linux/canvas.rs")]
+mod canvas;
+#[cfg_attr(not(windows), path = "linux/icon.rs")]
+mod icon;
+#[cfg_attr(not(windows), path = "linux/launch.rs")]
+mod launch;
+#[cfg_attr(not(windows), path = "linux/script.rs")]
 mod script;
+#[cfg_attr(not(windows), path = "linux/setup.rs")]
 mod setup;
+#[cfg_attr(not(windows), path = "linux/window.rs")]
 mod window;
 
 /// Construct the set of enabled plugins. Disabled plugins are never built,
@@ -60,9 +72,9 @@ fn plugins(config: &config::Config) -> Vec<Box<dyn plugin::Plugin>> {
 
 fn main() {
     // The index helper is this same exe: it builds the application index,
-    // writes it to disk and exits, keeping the shell's enumeration and
-    // imaging DLLs out of the launcher. Decided before anything else so a
-    // helper never touches the single-instance mutex, setup, or a window.
+    // writes it to disk and exits, keeping the libraries that takes out of
+    // the launcher. Decided before anything else so a helper never touches
+    // the single-instance check, setup, or a window.
     if std::env::args().nth(1).as_deref() == Some(appindex::HELPER_FLAG) {
         appindex::helper_main();
         return;
@@ -73,6 +85,13 @@ fn main() {
     }
 }
 
+#[cfg(not(windows))]
+fn fatal(msg: &str) {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn fatal(msg: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::{HSTRING, w};

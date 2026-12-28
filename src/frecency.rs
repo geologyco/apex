@@ -6,10 +6,11 @@
 //! plus a timestamp captures both frequency *and* recency. Comparing two
 //! entries then costs one `exp2` each.
 //!
-//! The file lives under `%LOCALAPPDATA%`, deliberately not beside
-//! `config.toml`. This is machine-local state that rewrites on every launch,
-//! whereas the config is user-owned and commonly symlinked into a dotfiles
-//! repo - writing churn there would leave the repo permanently dirty.
+//! The file lives under `%LOCALAPPDATA%` (`~/.local/state` on Linux),
+//! deliberately not beside `config.toml`. This is machine-local state that
+//! rewrites on every launch, whereas the config is user-owned and commonly
+//! symlinked into a dotfiles repo - writing churn there would leave the repo
+//! permanently dirty.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -75,8 +76,7 @@ pub fn now() -> u64 {
 }
 
 fn path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("apex").join("frecency.tsv"))
+    Some(crate::config::state_dir()?.join("frecency.tsv"))
 }
 
 impl Frecency {
@@ -137,10 +137,7 @@ impl Frecency {
     pub fn save(&mut self, now: u64) {
         self.prune(now);
         let Some(path) = path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&path, self.to_text());
+        let _ = crate::config::write_file(&path, self.to_text().as_bytes());
     }
 
     fn prune(&mut self, now: u64) {

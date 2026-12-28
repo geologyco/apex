@@ -22,7 +22,8 @@ feature loses.
    threads, no startup cost.
 2. **Ultra fast.** Instant summon, instant results. Work happens off the
    UI thread; the hot path stays allocation-light.
-3. **Native.** Pure Win32 + Direct2D. No Electron, no webview, no runtime.
+3. **Native.** Win32 + Direct2D on Windows; Wayland, Cairo and Pango on
+   Linux. No Electron, no webview, no runtime.
 4. **Gradual.** Ship a great launcher first. Everything else arrives as
    opt-in plugins, one at a time.
 5. **User-owned config.** Plain TOML, hand-editable, dotfiles-friendly.
@@ -181,6 +182,17 @@ of private memory; reading the index file adds none.
 - `Set Alias…` / `Remove Alias`, persisted to `[aliases]` in config
 - Exact alias match jumps the app to the top, shown as a pill beside the name
 - `Open in Explorer` reveals where an entry came from
+
+**Linux** (Wayland, on `main`)
+- The same application, scene and plugins; what each system does its own way
+  is in `src/` for Windows and `src/linux/` for Linux, under the same names
+- A layer surface, so Hyprland, Sway and others with `wlr-layer-shell` place
+  it; the hotkey is the compositor's, and runs `apex` to toggle the one that
+  stays
+- Drawn with Cairo and Pango into shared memory: 1.1 MB binary, about 5.5 MB
+  private after the first summon, 20 MB with what it shares
+- `.desktop` entries and theme icons, indexed by the same helper process,
+  which is the only one to load the SVG library
 
 **Config & integration**
 - `%APPDATA%\apex\config.toml`, auto-created with commented defaults

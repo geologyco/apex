@@ -37,12 +37,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use windows::Win32::UI::Shell::{SHSTOCKICONID, SIID_APPLICATION, SIID_FOLDER, SIID_INTERNET};
-
 use crate::config;
 use crate::fuzzy;
 use crate::icon;
-use crate::plugin::{Action, ActionResult, Aliases, Argument, FormField, Icon, Plugin, ResultItem};
+use crate::plugin::{
+    Action, ActionResult, Aliases, Argument, FormField, Icon, Plugin, ResultItem, Stock,
+};
 use crate::script::{self, Window};
 
 pub const ID: &str = "quicklinks";
@@ -154,13 +154,13 @@ impl Entry {
 /// Stock icons, extracted at most once each and shared by `Arc` across every
 /// quicklink that uses them.
 #[derive(Default)]
-struct IconCache(HashMap<i32, Option<Arc<Icon>>>);
+struct IconCache(HashMap<Stock, Option<Arc<Icon>>>);
 
 impl IconCache {
-    fn get(&mut self, id: SHSTOCKICONID) -> Option<Arc<Icon>> {
+    fn get(&mut self, which: Stock) -> Option<Arc<Icon>> {
         self.0
-            .entry(id.0)
-            .or_insert_with(|| icon::stock(id).map(Arc::new))
+            .entry(which)
+            .or_insert_with(|| icon::stock(which).map(Arc::new))
             .clone()
     }
 }
@@ -168,13 +168,13 @@ impl IconCache {
 /// Which stock icon suits a link. Deliberately does not extract the target's
 /// real icon: that needs shell COM calls, and this runs on the UI thread
 /// during startup, before there is a message pump to service them.
-fn icon_id(link: &str) -> SHSTOCKICONID {
+fn icon_for(link: &str) -> Stock {
     if link.contains("://") {
-        SIID_INTERNET
+        Stock::Internet
     } else if std::path::Path::new(&config::expand_path(link)).is_dir() {
-        SIID_FOLDER
+        Stock::Folder
     } else {
-        SIID_APPLICATION
+        Stock::Script
     }
 }
 
@@ -206,7 +206,7 @@ impl Quicklinks {
             };
             let open_with = kv.get("open_with").map(|s| s.trim()).unwrap_or_default();
             let window = kv.get("window").map(|s| s.trim()).unwrap_or_default();
-            let art = icons.get(icon_id(link));
+            let art = icons.get(icon_for(link));
             entries.push(Entry::new(
                 slug,
                 name,
@@ -249,7 +249,7 @@ impl Quicklinks {
             subtitle: "Quicklink".to_string(),
             payload: CREATE_PAYLOAD.to_string(),
             score,
-            icon: self.icons.get(SIID_INTERNET),
+            icon: self.icons.get(Stock::Internet),
         }
     }
 
@@ -312,17 +312,20 @@ impl Quicklinks {
         if template.missing(args) {
             return ActionResult::RequestArguments;
         }
-        match e.script(&template) {
+        let started = match e.script(&template) {
             Some(link) => {
                 let path = template.render(link.path.clone(), args, false, true);
                 let argv = template.argv(link.args, args);
-                script::run(&path, &argv, window.unwrap_or_else(|| e.window()), admin);
+                script::run(&path, &argv, window.unwrap_or_else(|| e.window()), admin)
             }
-            None => {
-                open(&template.fill(args), &e.open_with);
-            }
+            None => open(&template.fill(args), &e.open_with),
+        };
+        if started {
+            ActionResult::Close
+        } else {
+            // Leave the window up: nothing ran.
+            ActionResult::Done
         }
-        ActionResult::Close
     }
 
     /// Write a quicklink to memory and to the config file.
@@ -343,7 +346,7 @@ impl Quicklinks {
                 ("window", &window),
             ],
         );
-        let art = self.icons.get(icon_id(&link));
+        let art = self.icons.get(icon_for(&link));
         let entry = Entry::new(slug, name, link, open_with, window, art);
         match self.entries.iter().position(|e| e.slug == entry.slug) {
             Some(i) => self.entries[i] = entry,
@@ -993,9 +996,9 @@ fn percent_encode(s: &str) -> String {
 
 /// Hand the link to the shell, optionally through a specific program.
 ///
-/// Routes through [`crate::launch::open`] so the link opens unelevated even
-/// though apex is elevated - with `open_with` too, which goes by way of the
-/// desktop's Explorer.
+/// Routes through [`crate::launch::open`], so on Windows the link opens
+/// unelevated even though apex is elevated - with `open_with` too, which goes
+/// by way of the desktop's Explorer.
 fn open(link: &str, open_with: &str) -> bool {
     let program = (!open_with.is_empty()).then_some(open_with);
     crate::launch::open(link, program)
@@ -1352,7 +1355,7 @@ mod tests {
     }
 
     fn home() -> String {
-        std::env::var("USERPROFILE").unwrap()
+        config::expand_home("~")
     }
 
     /// A script link's path and arguments, as running it would pass them -
@@ -1368,6 +1371,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn a_link_that_nothing_opens_leaves_the_window_up() {
+        let links = [
+            ("app", ("open_with", "no-such-program-here")),
+            ("script", ("link", "/etc/no-such-script-here.sh")),
+        ];
+        for (slug, (key, value)) in links {
+            let mut q = ql(&[(slug, &[("link", "https://x.dev"), (key, value)])]);
+            let item = q.item_for(slug).unwrap();
+            assert!(matches!(q.activate(&item, &[]), ActionResult::Done), "{slug}");
+        }
+    }
+
+    #[test]
     fn a_link_to_a_script_splits_into_its_path_and_arguments() {
         // The path runs to its extension, spaces and all.
         assert_eq!(
@@ -1379,8 +1396,8 @@ mod tests {
         );
         // Quotes around it work too.
         assert_eq!(
-            script_of(r#""C:\My Scripts\x.bat" one"#, &[]),
-            Some((r"C:\My Scripts\x.bat".to_string(), strings(&["one"])))
+            script_of(r#""C:\My Scripts\x.py" one"#, &[]),
+            Some((r"C:\My Scripts\x.py".to_string(), strings(&["one"])))
         );
         assert_eq!(
             script_of(r"D:\sync.sh", &[]),
@@ -1417,7 +1434,8 @@ mod tests {
 
     #[test]
     fn a_path_may_start_with_home_and_name_environment_variables() {
-        let root = std::env::var("SystemRoot").unwrap();
+        let var = if cfg!(windows) { "SystemRoot" } else { "HOME" };
+        let root = std::env::var(var).unwrap();
         assert_eq!(
             script_of(r"~\dotfiles\scripts\flush-dns.ps1", &[])
                 .unwrap()
@@ -1428,29 +1446,24 @@ mod tests {
         // in a typed value.
         assert_eq!(
             script_of(
-                r#"%SystemRoot%\x.cmd %SystemRoot%\log {argument name="dir"}"#,
-                &["%SystemRoot%"]
+                &format!(r#"%{var}%\x.py %{var}%\log {{argument name="dir"}}"#),
+                &["%PATH%"]
             ),
             Some((
-                format!(r"{root}\x.cmd"),
-                vec![format!(r"{root}\log"), "%SystemRoot%".to_string()]
+                format!(r"{root}\x.py"),
+                vec![format!(r"{root}\log"), "%PATH%".to_string()]
             ))
         );
         // Plain path links expand too; URIs never do.
         assert_eq!(fill(r"~\Downloads", &[]), format!(r"{}\Downloads", home()));
         assert_eq!(fill("~", &[]), home());
         assert_eq!(fill(r"~user\x", &[]), r"~user\x");
+        for uri in ["https://x.dev/~me/%PATH%", "mailto:a@b.c?subject=%PATH%"] {
+            assert_eq!(fill(uri, &[]), uri);
+        }
         assert_eq!(
-            fill("https://x.dev/~me/%SystemRoot%", &[]),
-            "https://x.dev/~me/%SystemRoot%"
-        );
-        assert_eq!(
-            fill("mailto:a@b.c?subject=%SystemRoot%", &[]),
-            "mailto:a@b.c?subject=%SystemRoot%"
-        );
-        assert_eq!(
-            fill(r"C:\notes\{name}.md", &["%SystemRoot%"]),
-            r"C:\notes\%SystemRoot%.md"
+            fill(r"C:\notes\{name}.md", &["%PATH%"]),
+            r"C:\notes\%PATH%.md"
         );
     }
 

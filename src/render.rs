@@ -1,27 +1,129 @@
-//! Direct2D + DirectWrite rendering. All layout is in logical DIPs; the
-//! render target is DPI-aware so drawing scales per-monitor automatically.
+//! The scene: the window's layout and colours, and everything drawn in it. All
+//! layout is in logical DIPs.
 //!
-//! The scene is drawn into a 32-bit premultiplied DIB and copied into the
-//! window in `WM_PAINT` (see [`Renderer::blit`]). DWM honours the DIB's
-//! alpha (see `window::setup_frame`), so wherever the frame is
-//! transparent the compositor's live blur shows through - when translucent
-//! the background is just a tint over it. Software Direct2D into a DIB
-//! creates no swap chain, so it is cheaper than an hwnd target.
+//! What it is drawn with is [`crate::canvas`], which each system has its own
+//! of: Direct2D and DirectWrite on Windows, Cairo and Pango on Linux. The
+//! scene is described once, here, so the two look alike.
+//!
+//! Wherever the frame is transparent, the live blur the compositor puts
+//! behind the window shows through - so when translucent, the background is
+//! just a tint over it.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::Arc;
 
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::*;
-use windows::core::*;
-
+use crate::canvas::{Canvas, Error};
 use crate::editor::{FormEntry, TextField};
-use crate::plugin::{Action, Icon, ResultItem};
+use crate::plugin::{Action, ResultItem};
+
+/// A box in logical DIPs.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// Straight (not premultiplied) sRGB.
+#[derive(Clone, Copy)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+/// The scene's text styles.
+#[derive(Clone, Copy)]
+pub enum Font {
+    Input,
+    Arg,
+    Title,
+    /// Small text against the right edge.
+    Subtitle,
+    SubtitleLeft,
+    Panel,
+    Badge,
+    Header,
+}
+
+/// How a [`Font`] is set.
+pub struct Style {
+    /// In DIPs.
+    pub size: f32,
+    pub semibold: bool,
+    /// Centred in the height of its box, rather than from its top.
+    pub middle: bool,
+    pub right: bool,
+    /// Whether text too wide for its box may run on past it: editable fields
+    /// scroll sideways instead, to keep the caret in view.
+    pub runs_on: bool,
+}
+
+impl Font {
+    pub const ALL: [Font; 8] = [
+        Font::Input,
+        Font::Arg,
+        Font::Title,
+        Font::Subtitle,
+        Font::SubtitleLeft,
+        Font::Panel,
+        Font::Badge,
+        Font::Header,
+    ];
+
+    pub fn style(self) -> Style {
+        let plain = |size| Style {
+            size,
+            semibold: false,
+            middle: true,
+            right: false,
+            runs_on: false,
+        };
+        match self {
+            Font::Input => Style {
+                runs_on: true,
+                ..plain(20.0)
+            },
+            Font::Arg => Style {
+                runs_on: true,
+                ..plain(15.0)
+            },
+            Font::Title => plain(15.0),
+            Font::Subtitle => Style {
+                right: true,
+                ..plain(12.0)
+            },
+            Font::SubtitleLeft => plain(12.0),
+            Font::Panel => Style {
+                runs_on: true,
+                ..plain(14.0)
+            },
+            // The pill places its text by the measured ink, so it needs a
+            // fixed, known origin.
+            Font::Badge => Style {
+                middle: false,
+                ..plain(11.0)
+            },
+            Font::Header => Style {
+                semibold: true,
+                ..plain(11.5)
+            },
+        }
+    }
+}
+
+/// Side of the (generous) box the ink of a text is measured in; the text is
+/// never wrapped or clipped by it.
+pub const INK_BOX: f32 = 512.0;
+
+/// Where the glyphs of a text actually are, relative to its origin.
+pub struct Ink {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
 
 // ---- layout (logical DIPs) ----
 pub const WINDOW_WIDTH: f32 = 680.0;
@@ -45,6 +147,8 @@ const PANEL_W: f32 = 300.0;
 const PANEL_ROW: f32 = 32.0;
 const PANEL_PAD: f32 = 6.0;
 const PANEL_MARGIN: f32 = 8.0;
+/// Between the edge of a panel's row and its text.
+const PANEL_TEXT_X: f32 = 10.0;
 /// Width of the text caret.
 const CARET_W: f32 = 2.0;
 // Argument fields: outlined boxes after the query, one per argument the
@@ -224,6 +328,16 @@ pub enum InputHit {
     Arg(usize, usize),
 }
 
+/// What a point is on while a panel is open.
+#[derive(Clone, Copy)]
+pub enum PanelHit {
+    Outside,
+    /// An action, or a form's field, by index.
+    Row(usize),
+    /// In the panel, but on neither.
+    Blank,
+}
+
 /// The frame's size on screen, in physical pixels.
 pub struct Placement {
     pub width: u32,
@@ -232,14 +346,11 @@ pub struct Placement {
     /// Opacity of everything drawn, tint included, `0..=1`; the summon
     /// animation ramps it, per pixel.
     pub opacity: f32,
-    /// Uniform scale of the scene, `0 < scale <= 1`, drawn into the DIB's
-    /// top-left corner. Always 1 today: the window is painted in place.
-    pub scale: f32,
 }
 
 // ---- theme ----
-const fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
+const fn rgba(rgb: u32, a: f32) -> Color {
+    Color {
         r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
         g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
         b: (rgb & 0xFF) as f32 / 255.0,
@@ -247,35 +358,35 @@ const fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-/// The colours of one appearance. Two exist, following Windows' light/dark
-/// setting for apps; `[appearance] theme` pins either.
+/// The colours of one appearance. Two exist, following the system's
+/// light/dark setting; `[appearance] theme` pins either.
 pub struct Palette {
     /// Window background colour. Painted opaque when there is no live blur,
     /// and as a tint at `[appearance] opacity` over the blur otherwise, so
-    /// only the RGB matters here - the alpha is set at brush creation.
-    background: D2D1_COLOR_F,
-    text: D2D1_COLOR_F,
-    dim: D2D1_COLOR_F,
+    /// only the RGB matters here.
+    background: Color,
+    text: Color,
+    dim: Color,
     /// Hairline separators.
-    faint: D2D1_COLOR_F,
+    faint: Color,
     /// The highlighted row.
-    select: D2D1_COLOR_F,
-    panel: D2D1_COLOR_F,
-    badge_bg: D2D1_COLOR_F,
-    badge_fg: D2D1_COLOR_F,
+    select: Color,
+    panel: Color,
+    badge_bg: Color,
+    badge_fg: Color,
     /// Hairline edge of the alias pill.
-    badge_border: D2D1_COLOR_F,
+    badge_border: Color,
     /// Selected text.
-    selection: D2D1_COLOR_F,
+    selection: Color,
     /// Hairline rim just inside the window edge - the "glass edge" that
     /// reads as frosted even over a dark backdrop, where the blur alone is
     /// invisible.
-    border: D2D1_COLOR_F,
+    border: Color,
     /// The scrollbar thumb, its faint track, and the thumb's halo (opposite
     /// polarity, so the thumb reads over a light or a dark backdrop).
-    scrollbar: D2D1_COLOR_F,
-    scrollbar_track: D2D1_COLOR_F,
-    scrollbar_halo: D2D1_COLOR_F,
+    scrollbar: Color,
+    scrollbar_track: Color,
+    scrollbar_halo: Color,
 }
 
 // Over a dark desktop a dark tint on a dark blur is just dark, so the rim
@@ -315,113 +426,23 @@ const LIGHT: Palette = Palette {
     scrollbar_halo: rgba(0xFFFFFF, 0.30),
 };
 
+/// The window's rounded corners, which the rim just inside its edge follows.
+/// Windows cuts them itself, at 8.
+const CORNER: f32 = if cfg!(windows) { 8.0 } else { 11.5 };
+
+/// The Enter key in the bottom bar. Few Linux fonts have the arrow, and
+/// loading one that does costs more than all the other text together, so
+/// there it is a word, set off by a second space.
+const ENTER: &str = if cfg!(windows) { "\u{21b5}" } else { " Enter" };
+
 pub struct Renderer {
-    dwrite: IDWriteFactory,
-    d2d: ID2D1Factory,
-    fmt_input: IDWriteTextFormat,
-    fmt_arg: IDWriteTextFormat,
-    fmt_title: IDWriteTextFormat,
-    fmt_subtitle: IDWriteTextFormat,
-    fmt_subtitle_left: IDWriteTextFormat,
-    fmt_panel: IDWriteTextFormat,
-    fmt_badge: IDWriteTextFormat,
-    fmt_header: IDWriteTextFormat,
+    pub canvas: Canvas,
     palette: &'static Palette,
-    /// The palette's background: the solid fill when there is no blur, and
-    /// the RGB of the tint over it when there is.
-    background: D2D1_COLOR_F,
     /// Whether the compositor is providing a live blur behind the window.
     /// When true the background is a tint over it; when false, solid.
     translucent: bool,
     /// Alpha of that tint, `[appearance] opacity`.
     tint: f32,
-    target: Option<Target>,
-}
-
-/// Device-dependent resources, recreated if the target is lost or the window
-/// changes size.
-struct Target {
-    rt: ID2D1DCRenderTarget,
-    dib: Dib,
-    dpi: f32,
-    brushes: Brushes,
-    /// D2D copies of plugin icons, keyed by the Arc's data address.
-    /// Dropped with the target (i.e. every hide), so it stays small.
-    icons: HashMap<usize, ID2D1Bitmap>,
-}
-
-struct Brushes {
-    text: ID2D1SolidColorBrush,
-    dim: ID2D1SolidColorBrush,
-    faint: ID2D1SolidColorBrush,
-    select: ID2D1SolidColorBrush,
-    panel: ID2D1SolidColorBrush,
-    badge_bg: ID2D1SolidColorBrush,
-    badge_fg: ID2D1SolidColorBrush,
-    badge_border: ID2D1SolidColorBrush,
-    selection: ID2D1SolidColorBrush,
-    border: ID2D1SolidColorBrush,
-    scrollbar: ID2D1SolidColorBrush,
-    scrollbar_track: ID2D1SolidColorBrush,
-    scrollbar_halo: ID2D1SolidColorBrush,
-    /// The tint over the live blur when translucent.
-    bg_tint: ID2D1SolidColorBrush,
-    /// The opaque window fill, used only when the blur is off.
-    bg_solid: ID2D1SolidColorBrush,
-}
-
-/// A 32bpp top-down DIB selected into a memory DC: the pixels the window is
-/// made of. Physical pixels.
-struct Dib {
-    hdc: HDC,
-    bitmap: HBITMAP,
-    previous: HGDIOBJ,
-    width: u32,
-    height: u32,
-}
-
-impl Dib {
-    unsafe fn new(width: u32, height: u32) -> Result<Self> {
-        unsafe {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32), // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let hdc = CreateCompatibleDC(None);
-            if hdc.is_invalid() {
-                let _ = DeleteObject(bitmap.into());
-                return Err(Error::from_thread());
-            }
-            let previous = SelectObject(hdc, bitmap.into());
-            Ok(Self {
-                hdc,
-                bitmap,
-                previous,
-                width,
-                height,
-            })
-        }
-    }
-}
-
-impl Drop for Dib {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.hdc, self.previous);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.hdc);
-        }
-    }
 }
 
 impl Renderer {
@@ -429,140 +450,17 @@ impl Renderer {
     /// the background is painted as a tint at `tint` (`[appearance]
     /// opacity`, default 0.5) over it; otherwise it is painted solid. `dark`
     /// picks the palette.
-    pub fn new(translucent: bool, dark: bool, tint: Option<f32>) -> Result<Self> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-
-            let make = |size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
-                dwrite.CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )
-            };
-
-            // Editable fields never wrap: text longer than the field scrolls
-            // horizontally to keep the caret in view instead.
-            let fmt_input = make(20.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_input.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            fmt_input.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let fmt_arg = make(15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_arg.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            fmt_arg.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let fmt_title = make(15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let fmt_subtitle = make(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_subtitle.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            fmt_subtitle.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            let fmt_subtitle_left = make(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_subtitle_left.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let fmt_panel = make(14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            fmt_panel.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            fmt_panel.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            // Top-left aligned: the pill positions the text by its measured
-            // ink bounds, so it needs a fixed, known origin.
-            let fmt_badge = make(11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let fmt_header = make(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            fmt_header.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-            let palette = if dark { &DARK } else { &LIGHT };
-            Ok(Self {
-                d2d,
-                dwrite,
-                fmt_input,
-                fmt_arg,
-                fmt_title,
-                fmt_subtitle,
-                fmt_subtitle_left,
-                fmt_panel,
-                fmt_badge,
-                fmt_header,
-                palette,
-                background: palette.background,
-                translucent,
-                tint: tint.unwrap_or(0.5).clamp(0.0, 1.0),
-                target: None,
-            })
-        }
-    }
-
-    /// Make sure a target of the right size exists.
-    ///
-    /// The DIB is the window's size in physical pixels, so any change of
-    /// height (results coming and going) or DPI rebuilds it. That is cheap -
-    /// one allocation and a handful of brushes - and far simpler than
-    /// keeping an oversized bitmap around.
-    unsafe fn ensure_target(&mut self, width: u32, height: u32, dpi: f32) -> Result<()> {
-        if let Some(t) = &self.target
-            && t.dib.width == width
-            && t.dib.height == height
-            && t.dpi == dpi
-        {
-            return Ok(());
-        }
-        self.target = None;
-        unsafe {
-            let dib = Dib::new(width.max(1), height.max(1))?;
-            // Software rasterizer: our scene is trivial (one small window,
-            // redraws only on input) and skipping D3D/DXGI device creation
-            // saves ~50MB of process memory. CPU cost per frame is <1ms.
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 0.0,
-                dpiY: 0.0,
-                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let rt = self.d2d.CreateDCRenderTarget(&props)?;
-            let bounds = RECT {
-                left: 0,
-                top: 0,
-                right: dib.width as i32,
-                bottom: dib.height as i32,
-            };
-            rt.BindDC(dib.hdc, &bounds)?;
-            rt.SetDpi(dpi, dpi);
-
-            let brush = |c: &D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
-                rt.CreateSolidColorBrush(c, None)
-            };
-            let p = self.palette;
-            let bg = self.background;
-            let tint = self.tint;
-            self.target = Some(Target {
-                brushes: Brushes {
-                    text: brush(&p.text)?,
-                    dim: brush(&p.dim)?,
-                    faint: brush(&p.faint)?,
-                    select: brush(&p.select)?,
-                    panel: brush(&p.panel)?,
-                    badge_bg: brush(&p.badge_bg)?,
-                    badge_fg: brush(&p.badge_fg)?,
-                    badge_border: brush(&p.badge_border)?,
-                    selection: brush(&p.selection)?,
-                    border: brush(&p.border)?,
-                    scrollbar: brush(&p.scrollbar)?,
-                    scrollbar_track: brush(&p.scrollbar_track)?,
-                    scrollbar_halo: brush(&p.scrollbar_halo)?,
-                    bg_tint: brush(&D2D1_COLOR_F { a: tint, ..bg })?,
-                    bg_solid: brush(&D2D1_COLOR_F { a: 1.0, ..bg })?,
-                },
-                icons: HashMap::new(),
-                dib,
-                dpi,
-                rt,
-            });
-            Ok(())
-        }
+    pub fn new(translucent: bool, dark: bool, tint: Option<f32>) -> Result<Self, Error> {
+        let clear = 1.0 - tint.unwrap_or(0.5).clamp(0.0, 1.0);
+        Ok(Self {
+            canvas: Canvas::new()?,
+            palette: if dark { &DARK } else { &LIGHT },
+            translucent,
+            // Windows puts a material of the theme's own colour behind the
+            // blur. A Linux compositor only blurs, and a dark desktop would
+            // make a light window gray, so there the tint covers it twice.
+            tint: if cfg!(windows) || dark { 1.0 - clear } else { 1.0 - clear * clear },
+        })
     }
 
     /// The search bar field under a click at `x` DIPs from the window's left
@@ -576,12 +474,13 @@ impl Renderer {
         arg_focus: Option<usize>,
         x: f32,
     ) -> Option<InputHit> {
-        let layout = input_layout(&self.dwrite, &self.fmt_input, &self.fmt_arg, query, args);
+        let c = &self.canvas;
+        let layout = input_layout(c, query, args);
         for (i, &(left, right)) in layout.args.iter().enumerate() {
             if (left..right).contains(&x) {
                 let pos = hit_test_field(
-                    &self.dwrite,
-                    &self.fmt_arg,
+                    c,
+                    Font::Arg,
                     &args[i].value,
                     left + ARG_PAD_X,
                     right - left - ARG_PAD_X * 2.0,
@@ -592,8 +491,8 @@ impl Renderer {
             }
         }
         let pos = hit_test_field(
-            &self.dwrite,
-            &self.fmt_input,
+            c,
+            Font::Input,
             query,
             PAD_X,
             layout.query_right - PAD_X,
@@ -603,56 +502,27 @@ impl Renderer {
         Some(InputHit::Query(pos))
     }
 
-    /// Draw `frame` and put it on screen at `place`.
-    pub fn present(&mut self, hwnd: HWND, frame: &Frame, place: &Placement) {
-        unsafe {
-            if let Err(e) = self.ensure_target(place.width, place.height, place.dpi) {
-                crate::dlog!("present: target creation failed: {e}");
-                return;
-            }
-            let end = self.draw(frame, place);
-            if let Err(e) = &end {
-                crate::dlog!("present: EndDraw failed: {e}");
-            }
-            if matches!(&end, Err(e) if e.code() == D2DERR_RECREATE_TARGET) {
-                self.target = None;
-                return;
-            }
-            if self.target.is_none() {
-                return;
-            }
-            // GDI-compatible target: make sure the DIB bits are final before
-            // the window reads them.
-            let _ = GdiFlush();
-            // Mark the window dirty; the caller pumps the paint (see
-            // `window::repaint`) once it no longer holds the App, since
-            // WM_PAINT fetches it again.
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+    /// The byte offset in form field `index` nearest to a click at `x`.
+    pub fn hit_test_form(&self, panel: &PanelView, index: usize, x: f32) -> Option<usize> {
+        let PanelView::Form {
+            fields, focused, ..
+        } = panel
+        else {
+            return None;
+        };
+        hit_test_field(
+            &self.canvas,
+            Font::Panel,
+            &fields.get(index)?.value,
+            WINDOW_WIDTH - PANEL_MARGIN - FORM_W + PANEL_PAD + PANEL_TEXT_X,
+            FORM_W - (PANEL_PAD + PANEL_TEXT_X) * 2.0,
+            *focused == index,
+            x,
+        )
     }
 
-    /// Copy the last drawn frame into `hdc`, the window's paint DC. The DIB
-    /// is premultiplied BGRA and `BitBlt` copies its alpha verbatim, which DWM
-    /// honours for this window (see `window::setup_frame`).
-    pub fn blit(&self, hdc: HDC) {
-        if let Some(t) = &self.target {
-            unsafe {
-                let _ = BitBlt(
-                    hdc,
-                    0,
-                    0,
-                    t.dib.width as i32,
-                    t.dib.height as i32,
-                    Some(t.dib.hdc),
-                    0,
-                    0,
-                    SRCCOPY,
-                );
-            }
-        }
-    }
-
-    unsafe fn draw(&mut self, frame: &Frame, place: &Placement) -> Result<()> {
+    /// Draw `frame` onto the canvas.
+    pub fn draw(&mut self, frame: &Frame, place: &Placement) {
         let Frame {
             query,
             args,
@@ -666,580 +536,515 @@ impl Renderer {
             scroll,
             panel,
         } = frame;
-        let (query, caret_visible, selected, scroll) = (*query, *caret_visible, *selected, *scroll);
-        let (args, arg_focus) = (*args, *arg_focus);
-        let translucent = self.translucent;
-        let Self {
-            dwrite,
-            fmt_input,
-            fmt_arg,
-            fmt_title,
-            fmt_subtitle,
-            fmt_subtitle_left,
-            fmt_panel,
-            fmt_badge,
-            fmt_header,
-            target,
-            ..
-        } = self;
-        let t = target.as_mut().unwrap();
-        let rt = &t.rt;
-        let b = &t.brushes;
-        unsafe {
-            // `scale` is 1 today (the summon animation only fades); a lower
-            // value would draw the scene at a proportionally lower DPI,
-            // shrinking it uniformly into the DIB's top-left corner.
-            let dpi = t.dpi * place.scale;
-            rt.SetDpi(dpi, dpi);
-            // And fades it by drawing everything, tint included, with less
-            // opacity. Brushes keep their opacity, so it is reset each frame.
-            let opacity = place.opacity.clamp(0.0, 1.0);
-            for brush in [
-                &b.text,
-                &b.dim,
-                &b.faint,
-                &b.select,
-                &b.panel,
-                &b.badge_bg,
-                &b.badge_fg,
-                &b.badge_border,
-                &b.selection,
-                &b.border,
-                &b.scrollbar,
-                &b.scrollbar_track,
-                &b.scrollbar_halo,
-                &b.bg_tint,
-                // Not bg_solid: without a backdrop the window's alpha is
-                // ignored, so a faded fill would show as a darkened slab
-                // rather than a fade. The foreground fades in over it.
-            ] {
-                brush.SetOpacity(opacity);
-            }
+        let (caret_visible, selected, scroll) = (*caret_visible, *selected, *scroll);
+        let arg_focus = *arg_focus;
+        let p = self.palette;
+        let c = &mut self.canvas;
+        if !c.begin(place) {
+            return;
+        }
+        let width = place.width as f32 * 96.0 / place.dpi;
+        let height = place.height as f32 * 96.0 / place.dpi;
+        let full = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: width,
+            bottom: height,
+        };
 
-            let width = t.dib.width as f32 * 96.0 / t.dpi;
-            let height = t.dib.height as f32 * 96.0 / t.dpi;
-            let full = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: width,
-                bottom: height,
-            };
+        // The compositor's live blur shows through wherever the frame is
+        // transparent; when there is one, this is the tint over it. A solid
+        // fill is not faded: without a backdrop a faded one would show as a
+        // darkened slab rather than a fade. The foreground fades in over it.
+        let background = Color {
+            a: if self.translucent { self.tint } else { 1.0 },
+            ..p.background
+        };
+        c.opacity = if self.translucent { place.opacity } else { 1.0 };
+        if cfg!(windows) {
+            c.fill(&full, background);
+        } else {
+            c.fill_round(&full, CORNER + 0.5, background);
+        }
+        c.opacity = place.opacity;
 
-            rt.BeginDraw();
-            rt.Clear(None);
-            if translucent {
-                // The compositor's live blur shows through wherever the frame
-                // is transparent; this is the tint over it.
-                rt.FillRectangle(&full, &b.bg_tint);
-            } else {
-                rt.FillRectangle(&full, &b.bg_solid);
-            }
-
-            // Search input: the query (or its placeholder), then the
-            // selected row's argument fields.
-            let input_rect = D2D_RECT_F {
-                left: PAD_X,
-                top: 0.0,
-                right: width - PAD_X,
-                bottom: INPUT_H,
-            };
-            if query.is_empty() && args.is_empty() {
-                draw_text(rt, "Search apps and commands…", fmt_input, &input_rect, &b.dim);
-            }
-            let layout = input_layout(dwrite, fmt_input, fmt_arg, query, args);
-            // No caret anywhere while a panel has the keyboard.
-            let typing = panel.is_none();
-            draw_field(
-                rt,
-                dwrite,
-                b,
-                query,
-                fmt_input,
-                &D2D_RECT_F {
-                    right: layout.query_right,
-                    ..input_rect
+        // Search input: the query (or its placeholder), then the
+        // selected row's argument fields.
+        let input_rect = Rect {
+            left: PAD_X,
+            top: 0.0,
+            right: width - PAD_X,
+            bottom: INPUT_H,
+        };
+        if query.is_empty() && args.is_empty() {
+            c.text("Search apps and commands…", Font::Input, &input_rect, p.dim);
+        }
+        let layout = input_layout(c, query, args);
+        // No caret anywhere while a panel has the keyboard.
+        let typing = panel.is_none();
+        draw_field(
+            c,
+            p,
+            query,
+            Font::Input,
+            &Rect {
+                right: layout.query_right,
+                ..input_rect
+            },
+            (typing && arg_focus.is_none()).then_some(Focus {
+                caret_visible,
+                caret_half: 12.0,
+            }),
+        );
+        for (i, (arg, &(left, right))) in args.iter().zip(&layout.args).enumerate() {
+            let focused = typing && arg_focus == Some(i);
+            let top = (INPUT_H - ARG_H) / 2.0;
+            // Outline inset half a DIP so the hairline stays crisp; the
+            // field with the caret is drawn brighter.
+            c.stroke_round(
+                &Rect {
+                    left: left + 0.5,
+                    top: top + 0.5,
+                    right: right - 0.5,
+                    bottom: top + ARG_H - 0.5,
                 },
-                (typing && arg_focus.is_none()).then_some(Focus {
+                ARG_RADIUS,
+                if focused { p.dim } else { p.badge_border },
+            );
+            let inner = Rect {
+                left: left + ARG_PAD_X,
+                top,
+                right: right - ARG_PAD_X,
+                bottom: top + ARG_H,
+            };
+            // The argument's name stands in until something is typed.
+            if arg.value.is_empty() {
+                c.clip(&inner);
+                c.text(&arg.label, Font::Arg, &inner, p.dim);
+                c.unclip();
+            }
+            draw_field(
+                c,
+                p,
+                &arg.value,
+                Font::Arg,
+                &inner,
+                focused.then_some(Focus {
                     caret_visible,
-                    caret_half: 12.0,
+                    caret_half: 9.0,
                 }),
             );
-            for (i, (arg, &(left, right))) in args.iter().zip(&layout.args).enumerate() {
-                let focused = typing && arg_focus == Some(i);
-                let top = (INPUT_H - ARG_H) / 2.0;
-                // Outline inset half a DIP so the hairline stays crisp; the
-                // field with the caret is drawn brighter.
-                rt.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: left + 0.5,
-                            top: top + 0.5,
-                            right: right - 0.5,
-                            bottom: top + ARG_H - 0.5,
-                        },
-                        radiusX: ARG_RADIUS,
-                        radiusY: ARG_RADIUS,
+        }
+
+        // The list region and bottom bar are always drawn - the window is
+        // a fixed size, so an empty result set leaves the list area blank
+        // rather than collapsing the window to the input.
+        c.fill(
+            &Rect {
+                left: 0.0,
+                top: INPUT_H,
+                right: width,
+                bottom: INPUT_H + 1.0,
+            },
+            p.faint,
+        );
+
+        let list_top = INPUT_H + 1.0;
+        let view_h = list_viewport_height(results.len(), sections.len());
+        let list = Rect {
+            left: 0.0,
+            top: list_top,
+            right: width,
+            bottom: list_top + view_h,
+        };
+        // Clip so scrolled rows cannot bleed over the input or bar.
+        c.clip(&list);
+
+        for (start, title) in sections.iter() {
+            // A header sits directly above the row it introduces.
+            let hy = list_top + row_offset(sections, *start) - HEADER_H - scroll;
+            if hy + HEADER_H < list_top || hy > list_top + view_h {
+                continue;
+            }
+            c.text(
+                title.as_ref(),
+                Font::Header,
+                &Rect {
+                    left: PAD_X,
+                    top: hy,
+                    right: width - PAD_X,
+                    bottom: hy + HEADER_H,
+                },
+                p.dim,
+            );
+        }
+
+        for (i, item) in results.iter().enumerate() {
+            let y = list_top + row_offset(sections, i) - scroll;
+            // Cull rows outside the viewport: the default list can
+            // hold every installed app.
+            if y + ROW_H < list_top || y > list_top + view_h {
+                continue;
+            }
+            if i == selected {
+                c.fill_round(
+                    &Rect {
+                        left: SEL_MARGIN,
+                        top: y,
+                        right: width - SEL_MARGIN,
+                        bottom: y + ROW_H,
                     },
-                    if focused { &b.dim } else { &b.badge_border },
-                    1.0,
-                    None,
+                    8.0,
+                    p.select,
                 );
-                let inner = D2D_RECT_F {
-                    left: left + ARG_PAD_X,
-                    top,
-                    right: right - ARG_PAD_X,
-                    bottom: top + ARG_H,
+            }
+            // A row turned off in the sources view is drawn faded.
+            let off = dimmed.get(i).copied().unwrap_or(false);
+            if let Some(icon) = &item.icon {
+                let top = y + (ROW_H - ICON_SIZE) / 2.0;
+                c.image(
+                    icon,
+                    &Rect {
+                        left: PAD_X,
+                        top,
+                        right: PAD_X + ICON_SIZE,
+                        bottom: top + ICON_SIZE,
+                    },
+                    if off { 0.35 } else { 1.0 },
+                );
+            }
+
+            // The type column on the right, and what follows the title,
+            // measured first: a long title gives way to them.
+            let row = Rect {
+                left: PAD_X,
+                top: y,
+                right: width - PAD_X,
+                bottom: y + ROW_H,
+            };
+            let mut taken = 0.0;
+            if !item.subtitle.is_empty() {
+                c.text(&item.subtitle, Font::Subtitle, &row, p.dim);
+                taken += c.measure(&item.subtitle, Font::Subtitle) + BADGE_GAP;
+            }
+            let category_w = c.measure(&item.category, Font::Title);
+            if !item.category.is_empty() {
+                taken += CATEGORY_GAP + category_w;
+            }
+            let badge = item.badge.as_ref().and_then(|badge| {
+                let text = badge.to_uppercase();
+                let ink = c.ink(&text, Font::Badge)?;
+                taken += BADGE_GAP + ink.width + BADGE_PAD_X * 2.0;
+                Some((text, ink))
+            });
+
+            // Walk a cursor along the row: title, then the dimmed
+            // category, then the alias pill - the Raycast order.
+            let mut cursor = PAD_X + ICON_SIZE + ICON_GAP;
+            let title_right = (row.right - taken).max(cursor);
+            c.text(
+                &item.title,
+                Font::Title,
+                &Rect {
+                    left: cursor,
+                    right: title_right,
+                    ..row
+                },
+                if off { p.dim } else { p.text },
+            );
+            cursor += c
+                .measure(&item.title, Font::Title)
+                .min(title_right - cursor);
+
+            // Category, in the same face as the title but dimmed.
+            if !item.category.is_empty() {
+                cursor += CATEGORY_GAP;
+                c.text(
+                    &item.category,
+                    Font::Title,
+                    &Rect {
+                        left: cursor,
+                        ..row
+                    },
+                    p.dim,
+                );
+                cursor += category_w;
+            }
+
+            // Alias pill, after the title (and category): the alias
+            // in capitals, its ink centred both ways. Centring the
+            // ink rather than the font's line box is what keeps
+            // capitals (no descenders) from floating high.
+            if let Some((text, ink)) = badge {
+                let left = cursor + BADGE_GAP;
+                let pill = Rect {
+                    left,
+                    top: y + (ROW_H - BADGE_H) / 2.0,
+                    right: left + ink.width + BADGE_PAD_X * 2.0,
+                    bottom: y + (ROW_H + BADGE_H) / 2.0,
                 };
-                // The argument's name stands in until something is typed.
-                if arg.value.is_empty() {
-                    rt.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
-                    draw_text(rt, &arg.label, fmt_arg, &inner, &b.dim);
-                    rt.PopAxisAlignedClip();
+                c.fill_round(&pill, 6.0, p.badge_bg);
+                // Hairline edge, inset half a DIP so the stroke
+                // stays crisp - the key-cap look.
+                c.stroke_round(
+                    &Rect {
+                        left: pill.left + 0.5,
+                        top: pill.top + 0.5,
+                        right: pill.right - 0.5,
+                        bottom: pill.bottom - 0.5,
+                    },
+                    5.5,
+                    p.badge_border,
+                );
+                // Origin such that the ink box lands in the middle of
+                // the pill. The box is generous, so nothing wraps in it.
+                let origin_x = pill.left + BADGE_PAD_X - ink.left;
+                let origin_y = (pill.top + pill.bottom - ink.height) / 2.0 - ink.top;
+                c.text(
+                    &text,
+                    Font::Badge,
+                    &Rect {
+                        left: origin_x,
+                        top: origin_y,
+                        right: origin_x + INK_BOX,
+                        bottom: origin_y + INK_BOX,
+                    },
+                    p.badge_fg,
+                );
+            }
+        }
+        c.unclip();
+
+        // Scrollbar, when the list is taller than the viewport. A
+        // thin rounded thumb on the right edge, sized and positioned
+        // by how far through the content the scroll is - Raycast-style.
+        if let Some(sb) = scrollbar(results.len(), sections.len(), scroll) {
+            let r = SCROLLBAR_W / 2.0;
+            // Faint track the whole viewport tall: the gutter reads
+            // as one even when the thumb is small.
+            c.fill_round(
+                &Rect {
+                    left: sb.x0,
+                    top: sb.track_top,
+                    right: sb.x1,
+                    bottom: sb.track_top + sb.track_h,
+                },
+                r,
+                p.scrollbar_track,
+            );
+            let thumb = Rect {
+                left: sb.x0,
+                top: sb.thumb_top,
+                right: sb.x1,
+                bottom: sb.thumb_top + sb.thumb_h,
+            };
+            c.fill_round(
+                &Rect {
+                    left: thumb.left - SCROLLBAR_HALO,
+                    top: thumb.top - SCROLLBAR_HALO,
+                    right: thumb.right + SCROLLBAR_HALO,
+                    bottom: thumb.bottom + SCROLLBAR_HALO,
+                },
+                r + SCROLLBAR_HALO,
+                p.scrollbar_halo,
+            );
+            c.fill_round(&thumb, r, p.scrollbar);
+        }
+
+        // Bottom bar with key hints.
+        let hint = match panel {
+            Some(PanelView::Form { .. }) => format!("Save {ENTER}      Field Tab"),
+            Some(PanelView::TextInput { .. }) => format!("Confirm {ENTER}"),
+            Some(PanelView::Actions { .. }) => format!("Run {ENTER}"),
+            None => format!("{enter_hint} {ENTER}      Actions Ctrl+K"),
+        };
+        let bar_top = height - BAR_H;
+        c.fill(
+            &Rect {
+                left: 0.0,
+                top: bar_top,
+                right: width,
+                bottom: bar_top + 1.0,
+            },
+            p.faint,
+        );
+        let bar_rect = Rect {
+            left: PAD_X,
+            top: bar_top,
+            right: width - PAD_X,
+            bottom: height,
+        };
+        c.text("Apex", Font::SubtitleLeft, &bar_rect, p.dim);
+        c.text(&hint, Font::Subtitle, &bar_rect, p.dim);
+
+        // Overlay panel (actions / text input / form), bottom-right.
+        // Outside the results block: a form can be taller than a short
+        // result list, and the window is sized to fit it.
+        if let Some(view) = panel {
+            draw_panel(c, p, view, (width, height), caret_visible);
+        }
+
+        // Glass-edge rim, drawn last so it sits crisply at the very edge
+        // over everything. Inset half the stroke so the 1px line stays
+        // inside the window and traces its rounded corners.
+        c.stroke_round(
+            &Rect {
+                left: 0.5,
+                top: 0.5,
+                right: width - 0.5,
+                bottom: height - 0.5,
+            },
+            CORNER,
+            p.border,
+        );
+        c.end();
+    }
+}
+
+/// The box of an open panel, which sits in the window's bottom right corner.
+fn panel_rect(view: &PanelView, width: f32, height: f32) -> Rect {
+    let (panel_w, panel_h) = match view {
+        PanelView::Actions { actions, .. } => (
+            PANEL_W,
+            actions.len().max(1) as f32 * PANEL_ROW + PANEL_PAD * 2.0,
+        ),
+        PanelView::TextInput { .. } => (PANEL_W, PANEL_ROW + PANEL_PAD * 2.0),
+        PanelView::Form { fields, .. } => (FORM_W, form_panel_height(fields.len())),
+    };
+    Rect {
+        left: width - PANEL_MARGIN - panel_w,
+        top: height - BAR_H - PANEL_MARGIN - panel_h,
+        right: width - PANEL_MARGIN,
+        bottom: height - BAR_H - PANEL_MARGIN,
+    }
+}
+
+/// The box of an action, or of a form's field, in the panel at `panel`.
+fn panel_row(view: &PanelView, panel: &Rect, index: usize) -> Rect {
+    let (first, row_h) = match view {
+        PanelView::Form { .. } => (FORM_TITLE_H, FORM_ROW),
+        _ => (0.0, PANEL_ROW),
+    };
+    let top = panel.top + PANEL_PAD + first + index as f32 * row_h;
+    Rect {
+        left: panel.left + PANEL_PAD,
+        top,
+        right: panel.right - PANEL_PAD,
+        bottom: top + row_h,
+    }
+}
+
+/// What of an open panel is under a point. `height` is the window's.
+pub fn hit_test_panel(view: &PanelView, height: f32, x: f32, y: f32) -> PanelHit {
+    let panel = panel_rect(view, WINDOW_WIDTH, height);
+    let inside = |r: &Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    if !inside(&panel) {
+        return PanelHit::Outside;
+    }
+    let rows = match view {
+        PanelView::Actions { actions, .. } => actions.len(),
+        PanelView::Form { fields, .. } => fields.len(),
+        PanelView::TextInput { .. } => 0,
+    };
+    (0..rows)
+        .find(|&i| inside(&panel_row(view, &panel, i)))
+        .map_or(PanelHit::Blank, PanelHit::Row)
+}
+
+fn draw_panel(
+    c: &mut Canvas,
+    p: &Palette,
+    view: &PanelView,
+    (width, height): (f32, f32),
+    caret_visible: bool,
+) {
+    let rect = panel_rect(view, width, height);
+    c.fill_round(&rect, 10.0, p.panel);
+
+    match view {
+        PanelView::Actions { actions, selected } => {
+            for (i, action) in actions.iter().enumerate() {
+                let row = panel_row(view, &rect, i);
+                if i == *selected {
+                    c.fill_round(&row, 6.0, p.select);
                 }
+                let label_rect = Rect {
+                    left: row.left + PANEL_TEXT_X,
+                    right: row.right - PANEL_TEXT_X,
+                    ..row
+                };
+                c.text(&action.label, Font::Panel, &label_rect, p.text);
+            }
+        }
+        PanelView::TextInput { prompt, buffer } => {
+            let row = panel_row(view, &rect, 0);
+            let row = Rect {
+                left: row.left + PANEL_TEXT_X,
+                right: row.right - PANEL_TEXT_X,
+                ..row
+            };
+            let prompt_text = format!("{prompt}: ");
+            c.text(&prompt_text, Font::Panel, &row, p.dim);
+            let prompt_w = c.measure(&prompt_text, Font::Panel);
+            draw_field(
+                c,
+                p,
+                buffer,
+                Font::Panel,
+                &Rect {
+                    left: row.left + prompt_w + 8.0,
+                    ..row
+                },
+                Some(Focus {
+                    caret_visible,
+                    caret_half: 9.0,
+                }),
+            );
+        }
+        PanelView::Form {
+            title,
+            fields,
+            focused,
+        } => {
+            let title_rect = Rect {
+                left: rect.left + PANEL_PAD + PANEL_TEXT_X,
+                top: rect.top + PANEL_PAD,
+                right: rect.right - PANEL_PAD - PANEL_TEXT_X,
+                bottom: rect.top + PANEL_PAD + FORM_TITLE_H,
+            };
+            c.text(title, Font::Panel, &title_rect, p.dim);
+
+            for (i, field) in fields.iter().enumerate() {
+                let row = panel_row(view, &rect, i);
+                if i == *focused {
+                    c.fill_round(&row, 6.0, p.select);
+                }
+                let label_rect = Rect {
+                    left: row.left + PANEL_TEXT_X,
+                    top: row.top + 3.0,
+                    right: row.right - PANEL_TEXT_X,
+                    bottom: row.top + 3.0 + FORM_LABEL_H,
+                };
+                c.text(&field.label, Font::SubtitleLeft, &label_rect, p.dim);
+
+                let value_rect = Rect {
+                    left: row.left + PANEL_TEXT_X,
+                    top: row.top + FORM_LABEL_H,
+                    right: row.right - PANEL_TEXT_X,
+                    bottom: row.bottom,
+                };
                 draw_field(
-                    rt,
-                    dwrite,
-                    b,
-                    &arg.value,
-                    fmt_arg,
-                    &inner,
-                    focused.then_some(Focus {
+                    c,
+                    p,
+                    &field.value,
+                    Font::Panel,
+                    &value_rect,
+                    (i == *focused).then_some(Focus {
                         caret_visible,
-                        caret_half: 9.0,
+                        caret_half: 8.0,
                     }),
                 );
             }
-
-            // The list region and bottom bar are always drawn - the window is
-            // a fixed size, so an empty result set leaves the list area blank
-            // (with a hint) rather than collapsing the window to the input.
-            {
-                // Separator under the input.
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: INPUT_H,
-                        right: width,
-                        bottom: INPUT_H + 1.0,
-                    },
-                    &b.faint,
-                );
-
-                let list_top = INPUT_H + 1.0;
-                let view_h = list_viewport_height(results.len(), sections.len());
-                // Clip so scrolled rows cannot bleed over the input or bar.
-                rt.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: list_top,
-                        right: width,
-                        bottom: list_top + view_h,
-                    },
-                    D2D1_ANTIALIAS_MODE_ALIASED,
-                );
-
-                for (start, title) in sections.iter() {
-                    // A header sits directly above the row it introduces.
-                    let hy = list_top + row_offset(sections, *start) - HEADER_H - scroll;
-                    if hy + HEADER_H < list_top || hy > list_top + view_h {
-                        continue;
-                    }
-                    draw_text(
-                        rt,
-                        title.as_ref(),
-                        fmt_header,
-                        &D2D_RECT_F {
-                            left: PAD_X,
-                            top: hy,
-                            right: width - PAD_X,
-                            bottom: hy + HEADER_H,
-                        },
-                        &b.dim,
-                    );
-                }
-
-                for (i, item) in results.iter().enumerate() {
-                    let y = list_top + row_offset(sections, i) - scroll;
-                    // Cull rows outside the viewport: the default list can
-                    // hold every installed app.
-                    if y + ROW_H < list_top || y > list_top + view_h {
-                        continue;
-                    }
-                    if i == selected {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: SEL_MARGIN,
-                                    top: y,
-                                    right: width - SEL_MARGIN,
-                                    bottom: y + ROW_H,
-                                },
-                                radiusX: 8.0,
-                                radiusY: 8.0,
-                            },
-                            &b.select,
-                        );
-                    }
-                    // A row turned off in the sources view is drawn faded.
-                    let off = dimmed.get(i).copied().unwrap_or(false);
-                    if let Some(icon) = &item.icon
-                        && let Some(bmp) = icon_bitmap(rt, &mut t.icons, icon)
-                    {
-                        let top = y + (ROW_H - ICON_SIZE) / 2.0;
-                        rt.DrawBitmap(
-                            &bmp,
-                            Some(&D2D_RECT_F {
-                                left: PAD_X,
-                                top,
-                                right: PAD_X + ICON_SIZE,
-                                bottom: top + ICON_SIZE,
-                            }),
-                            if off { opacity * 0.35 } else { opacity },
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
-                        );
-                    }
-                    let title_rect = D2D_RECT_F {
-                        left: PAD_X + ICON_SIZE + ICON_GAP,
-                        top: y,
-                        right: width - PAD_X,
-                        bottom: y + ROW_H,
-                    };
-                    draw_text(
-                        rt,
-                        &item.title,
-                        fmt_title,
-                        &title_rect,
-                        if off { &b.dim } else { &b.text },
-                    );
-
-                    // Walk a cursor along the row: title, then the dimmed
-                    // category, then the alias pill - the Raycast order.
-                    let mut cursor =
-                        title_rect.left + measure(dwrite, fmt_title, &item.title);
-
-                    // Category, in the same face as the title but dimmed.
-                    if !item.category.is_empty() {
-                        cursor += CATEGORY_GAP;
-                        let cat_rect = D2D_RECT_F {
-                            left: cursor,
-                            top: y,
-                            right: width - PAD_X,
-                            bottom: y + ROW_H,
-                        };
-                        draw_text(rt, &item.category, fmt_title, &cat_rect, &b.dim);
-                        cursor += measure(dwrite, fmt_title, &item.category);
-                    }
-
-                    // Alias pill, after the title (and category): the alias
-                    // in capitals, its ink centred both ways. Centring the
-                    // ink rather than DirectWrite's line box is what keeps
-                    // capitals (no descenders) from floating high.
-                    if let Some(badge) = &item.badge {
-                        let text = badge.to_uppercase();
-                        if let Some(ink) = ink_bounds(dwrite, fmt_badge, &text) {
-                            let left = cursor + BADGE_GAP;
-                            let pill = D2D_RECT_F {
-                                left,
-                                top: y + (ROW_H - BADGE_H) / 2.0,
-                                right: left + ink.width + BADGE_PAD_X * 2.0,
-                                bottom: y + (ROW_H + BADGE_H) / 2.0,
-                            };
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: pill,
-                                    radiusX: 6.0,
-                                    radiusY: 6.0,
-                                },
-                                &b.badge_bg,
-                            );
-                            // Hairline edge, inset half a DIP so the stroke
-                            // stays crisp - the key-cap look.
-                            rt.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F {
-                                        left: pill.left + 0.5,
-                                        top: pill.top + 0.5,
-                                        right: pill.right - 0.5,
-                                        bottom: pill.bottom - 0.5,
-                                    },
-                                    radiusX: 5.5,
-                                    radiusY: 5.5,
-                                },
-                                &b.badge_border,
-                                1.0,
-                                None,
-                            );
-                            // Layout origin such that the ink box lands in
-                            // the middle of the pill.
-                            let origin_x = pill.left + BADGE_PAD_X - ink.left;
-                            let origin_y = (pill.top + pill.bottom - ink.height) / 2.0 - ink.top;
-                            draw_text(
-                                rt,
-                                &text,
-                                fmt_badge,
-                                &D2D_RECT_F {
-                                    left: origin_x,
-                                    top: origin_y,
-                                    right: origin_x + INK_BOX,
-                                    bottom: origin_y + INK_BOX,
-                                },
-                                &b.badge_fg,
-                            );
-                        }
-                    }
-
-                    if !item.subtitle.is_empty() {
-                        let row = D2D_RECT_F {
-                            left: PAD_X,
-                            top: y,
-                            right: width - PAD_X,
-                            bottom: y + ROW_H,
-                        };
-                        draw_text(rt, &item.subtitle, fmt_subtitle, &row, &b.dim);
-                    }
-                }
-                rt.PopAxisAlignedClip();
-
-                // Scrollbar, when the list is taller than the viewport. A
-                // thin rounded thumb on the right edge, sized and positioned
-                // by how far through the content the scroll is - Raycast-style.
-                if let Some(sb) = scrollbar(results.len(), sections.len(), scroll) {
-                    let r = SCROLLBAR_W / 2.0;
-                    let pill = |rect: D2D_RECT_F, radius: f32| D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: radius,
-                        radiusY: radius,
-                    };
-                    // Faint track the whole viewport tall: the gutter reads
-                    // as one even when the thumb is small.
-                    rt.FillRoundedRectangle(
-                        &pill(
-                            D2D_RECT_F {
-                                left: sb.x0,
-                                top: sb.track_top,
-                                right: sb.x1,
-                                bottom: sb.track_top + sb.track_h,
-                            },
-                            r,
-                        ),
-                        &b.scrollbar_track,
-                    );
-                    let thumb = D2D_RECT_F {
-                        left: sb.x0,
-                        top: sb.thumb_top,
-                        right: sb.x1,
-                        bottom: sb.thumb_top + sb.thumb_h,
-                    };
-                    rt.FillRoundedRectangle(
-                        &pill(
-                            D2D_RECT_F {
-                                left: thumb.left - SCROLLBAR_HALO,
-                                top: thumb.top - SCROLLBAR_HALO,
-                                right: thumb.right + SCROLLBAR_HALO,
-                                bottom: thumb.bottom + SCROLLBAR_HALO,
-                            },
-                            r + SCROLLBAR_HALO,
-                        ),
-                        &b.scrollbar_halo,
-                    );
-                    rt.FillRoundedRectangle(&pill(thumb, r), &b.scrollbar);
-                }
-
-                // Bottom bar with key hints.
-                let row_hint = format!("{enter_hint} \u{21b5}      Actions Ctrl+K");
-                let hint = match panel {
-                    Some(PanelView::Form { .. }) => "Save \u{21b5}      Field Tab",
-                    Some(PanelView::TextInput { .. }) => "Confirm \u{21b5}",
-                    Some(PanelView::Actions { .. }) => "Run \u{21b5}",
-                    None => row_hint.as_str(),
-                };
-                let bar_top = height - BAR_H;
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: bar_top,
-                        right: width,
-                        bottom: bar_top + 1.0,
-                    },
-                    &b.faint,
-                );
-                let bar_rect = D2D_RECT_F {
-                    left: PAD_X,
-                    top: bar_top,
-                    right: width - PAD_X,
-                    bottom: height,
-                };
-                draw_text(rt, "Apex", fmt_subtitle_left, &bar_rect, &b.dim);
-                draw_text(rt, hint, fmt_subtitle, &bar_rect, &b.dim);
-            }
-
-            // Overlay panel (actions / text input / form), bottom-right.
-            // Outside the results block: a form can be taller than a short
-            // result list, and the window is sized to fit it.
-            if let Some(view) = panel {
-                let (panel_w, panel_h) = match view {
-                    PanelView::Actions { actions, .. } => (
-                        PANEL_W,
-                        actions.len().max(1) as f32 * PANEL_ROW + PANEL_PAD * 2.0,
-                    ),
-                    PanelView::TextInput { .. } => (PANEL_W, PANEL_ROW + PANEL_PAD * 2.0),
-                    PanelView::Form { fields, .. } => (FORM_W, form_panel_height(fields.len())),
-                };
-                let rect = D2D_RECT_F {
-                    left: width - PANEL_MARGIN - panel_w,
-                    top: height - BAR_H - PANEL_MARGIN - panel_h,
-                    right: width - PANEL_MARGIN,
-                    bottom: height - BAR_H - PANEL_MARGIN,
-                };
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    &b.panel,
-                );
-
-                match view {
-                    PanelView::Actions { actions, selected } => {
-                        let mut ay = rect.top + PANEL_PAD;
-                        for (i, action) in actions.iter().enumerate() {
-                            let row = D2D_RECT_F {
-                                left: rect.left + PANEL_PAD,
-                                top: ay,
-                                right: rect.right - PANEL_PAD,
-                                bottom: ay + PANEL_ROW,
-                            };
-                            if i == *selected {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: row,
-                                        radiusX: 6.0,
-                                        radiusY: 6.0,
-                                    },
-                                    &b.select,
-                                );
-                            }
-                            let label_rect = D2D_RECT_F {
-                                left: row.left + 10.0,
-                                right: row.right - 10.0,
-                                ..row
-                            };
-                            draw_text(rt, &action.label, fmt_panel, &label_rect, &b.text);
-                            ay += PANEL_ROW;
-                        }
-                    }
-                    PanelView::TextInput { prompt, buffer } => {
-                        let row = D2D_RECT_F {
-                            left: rect.left + PANEL_PAD + 10.0,
-                            top: rect.top + PANEL_PAD,
-                            right: rect.right - PANEL_PAD - 10.0,
-                            bottom: rect.bottom - PANEL_PAD,
-                        };
-                        let prompt_text = format!("{prompt}: ");
-                        draw_text(rt, &prompt_text, fmt_panel, &row, &b.dim);
-                        let prompt_w = measure(dwrite, fmt_panel, &prompt_text);
-                        let field_rect = D2D_RECT_F {
-                            left: row.left + prompt_w + 8.0,
-                            ..row
-                        };
-                        draw_field(
-                            rt,
-                            dwrite,
-                            b,
-                            buffer,
-                            fmt_panel,
-                            &field_rect,
-                            Some(Focus {
-                                caret_visible,
-                                caret_half: 9.0,
-                            }),
-                        );
-                    }
-                    PanelView::Form {
-                        title,
-                        fields,
-                        focused,
-                    } => {
-                        let title_rect = D2D_RECT_F {
-                            left: rect.left + PANEL_PAD + 10.0,
-                            top: rect.top + PANEL_PAD,
-                            right: rect.right - PANEL_PAD - 10.0,
-                            bottom: rect.top + PANEL_PAD + FORM_TITLE_H,
-                        };
-                        draw_text(rt, title, fmt_panel, &title_rect, &b.dim);
-
-                        let mut fy = rect.top + PANEL_PAD + FORM_TITLE_H;
-                        for (i, field) in fields.iter().enumerate() {
-                            let row = D2D_RECT_F {
-                                left: rect.left + PANEL_PAD,
-                                top: fy,
-                                right: rect.right - PANEL_PAD,
-                                bottom: fy + FORM_ROW,
-                            };
-                            if i == *focused {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: row,
-                                        radiusX: 6.0,
-                                        radiusY: 6.0,
-                                    },
-                                    &b.select,
-                                );
-                            }
-                            let label_rect = D2D_RECT_F {
-                                left: row.left + 10.0,
-                                top: row.top + 3.0,
-                                right: row.right - 10.0,
-                                bottom: row.top + 3.0 + FORM_LABEL_H,
-                            };
-                            draw_text(rt, &field.label, fmt_subtitle_left, &label_rect, &b.dim);
-
-                            let value_rect = D2D_RECT_F {
-                                left: row.left + 10.0,
-                                top: row.top + FORM_LABEL_H,
-                                right: row.right - 10.0,
-                                bottom: row.bottom,
-                            };
-                            draw_field(
-                                rt,
-                                dwrite,
-                                b,
-                                &field.value,
-                                fmt_panel,
-                                &value_rect,
-                                (i == *focused).then_some(Focus {
-                                    caret_visible,
-                                    caret_half: 8.0,
-                                }),
-                            );
-                            fy += FORM_ROW;
-                        }
-                    }
-                }
-            }
-
-            // Glass-edge rim, drawn last so it sits crisply at the very edge
-            // over everything. Inset half the stroke so the 1px line stays
-            // inside the window and traces the DWM rounded corners (~8 DIP).
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 0.5,
-                        top: 0.5,
-                        right: width - 0.5,
-                        bottom: height - 0.5,
-                    },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                },
-                &b.border,
-                1.0,
-                None,
-            );
-
-            rt.EndDraw(None, None)
         }
     }
 }
@@ -1260,13 +1065,7 @@ struct InputLayout {
 /// Lay out the search bar: the query, then a field per argument straight
 /// after its text. Shared by drawing and hit-testing, so a click lands on
 /// exactly what is drawn.
-fn input_layout(
-    dwrite: &IDWriteFactory,
-    fmt_input: &IDWriteTextFormat,
-    fmt_arg: &IDWriteTextFormat,
-    query: &TextField,
-    args: &[FormEntry],
-) -> InputLayout {
+fn input_layout(c: &Canvas, query: &TextField, args: &[FormEntry]) -> InputLayout {
     let right = WINDOW_WIDTH - PAD_X;
     if args.is_empty() {
         return InputLayout {
@@ -1282,13 +1081,13 @@ fn input_layout(
     let widths: Vec<f32> = args
         .iter()
         .map(|a| {
-            let name = measure(dwrite, fmt_arg, &a.label);
-            let value = measure(dwrite, fmt_arg, a.value.text());
+            let name = c.measure(&a.label, Font::Arg);
+            let value = c.measure(a.value.text(), Font::Arg);
             (name.max(value) + caret_room + ARG_PAD_X * 2.0).min(cap)
         })
         .collect();
     let fields_w = widths.iter().sum::<f32>() + ARG_GAP * (n - 1.0);
-    let wanted = PAD_X + measure(dwrite, fmt_input, query.text()) + caret_room;
+    let wanted = PAD_X + c.measure(query.text(), Font::Input) + caret_room;
     let query_right = wanted.min(right - fields_w - ARG_LEAD);
     let mut x = query_right + ARG_LEAD;
     let spans = widths
@@ -1309,8 +1108,8 @@ fn input_layout(
 /// [`draw_field`] drew from `left` in `avail` DIPs of width - shifted to
 /// keep the caret in view only while `focused`, as it was drawn.
 fn hit_test_field(
-    dwrite: &IDWriteFactory,
-    format: &IDWriteTextFormat,
+    c: &Canvas,
+    font: Font,
     field: &TextField,
     left: f32,
     avail: f32,
@@ -1319,46 +1118,11 @@ fn hit_test_field(
 ) -> Option<usize> {
     let text = field.text();
     let shift = if focused {
-        field_shift(measure(dwrite, format, &text[..field.caret()]), avail)
+        field_shift(c.measure(&text[..field.caret()], font), avail)
     } else {
         0.0
     };
-    let local = x - left + shift;
-    unsafe {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let layout = dwrite
-            .CreateTextLayout(&units, format, 8192.0, INPUT_H)
-            .ok()?;
-        let mut trailing = BOOL(0);
-        let mut inside = BOOL(0);
-        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-        layout
-            .HitTestPoint(
-                local,
-                INPUT_H / 2.0,
-                &mut trailing,
-                &mut inside,
-                &mut metrics,
-            )
-            .ok()?;
-        let mut units_left = metrics.textPosition as usize
-            + if trailing.as_bool() {
-                metrics.length as usize
-            } else {
-                0
-            };
-        // UTF-16 index back to a byte offset.
-        let mut bytes = 0;
-        for c in text.chars() {
-            let len16 = c.len_utf16();
-            if len16 > units_left {
-                break;
-            }
-            units_left -= len16;
-            bytes += c.len_utf8();
-        }
-        Some(bytes)
-    }
+    c.hit(text, font, x - left + shift)
 }
 
 /// How a focused field shows its caret. `None` means the field is not the
@@ -1376,17 +1140,16 @@ struct Focus {
 ///
 /// Text wider than the field scrolls left so the caret stays visible; the
 /// field is clipped to its rect so the overflow never shows.
-unsafe fn draw_field(
-    rt: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    brushes: &Brushes,
+fn draw_field(
+    c: &mut Canvas,
+    p: &Palette,
     field: &TextField,
-    format: &IDWriteTextFormat,
-    rect: &D2D_RECT_F,
+    font: Font,
+    rect: &Rect,
     focus: Option<Focus>,
 ) {
     let text = field.text();
-    let caret_x = measure(dwrite, format, &text[..field.caret()]);
+    let caret_x = c.measure(&text[..field.caret()], font);
     let shift = if focus.is_some() {
         field_shift(caret_x, rect.right - rect.left)
     } else {
@@ -1394,166 +1157,47 @@ unsafe fn draw_field(
     };
     let left = rect.left - shift;
     let mid = (rect.top + rect.bottom) / 2.0;
-    unsafe {
-        rt.PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
-        if let Some(focus) = focus
-            && let Some((a, b)) = field.selection()
-        {
-            let x0 = left + measure(dwrite, format, &text[..a]);
-            let x1 = left + measure(dwrite, format, &text[..b]);
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: x0,
-                        top: mid - focus.caret_half - 1.0,
-                        right: x1,
-                        bottom: mid + focus.caret_half + 1.0,
-                    },
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                },
-                &brushes.selection,
-            );
-        }
-        draw_text(
-            rt,
-            text,
-            format,
-            &D2D_RECT_F {
-                left,
-                top: rect.top,
-                // No wrapping, so the right edge only needs to be far away.
-                right: left + 1.0e5,
-                bottom: rect.bottom,
+    c.clip(rect);
+    if let Some(focus) = focus
+        && let Some((a, b)) = field.selection()
+    {
+        let x0 = left + c.measure(&text[..a], font);
+        let x1 = left + c.measure(&text[..b], font);
+        c.fill_round(
+            &Rect {
+                left: x0,
+                top: mid - focus.caret_half - 1.0,
+                right: x1,
+                bottom: mid + focus.caret_half + 1.0,
             },
-            &brushes.text,
+            3.0,
+            p.selection,
         );
-        if let Some(focus) = focus
-            && focus.caret_visible
-        {
-            let cx = left + caret_x + 1.0;
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: cx,
-                    top: mid - focus.caret_half,
-                    right: cx + CARET_W,
-                    bottom: mid + focus.caret_half,
-                },
-                &brushes.text,
-            );
-        }
-        rt.PopAxisAlignedClip();
     }
-}
-
-/// Side of the (generous) layout box used to measure ink; the text is never
-/// wrapped or clipped by it.
-const INK_BOX: f32 = 512.0;
-
-/// Where the glyphs actually are, relative to the layout origin.
-struct Ink {
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-}
-
-/// The ink bounds of `text` in `format`: the box the visible glyph pixels
-/// occupy, relative to the top-left of a layout laid out in an `INK_BOX`
-/// square. DirectWrite's overhang metrics are the distances from that box's
-/// edges to the outermost ink, positive outwards.
-fn ink_bounds(dwrite: &IDWriteFactory, format: &IDWriteTextFormat, text: &str) -> Option<Ink> {
-    if text.is_empty() {
-        return None;
-    }
-    unsafe {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let layout = dwrite
-            .CreateTextLayout(&units, format, INK_BOX, INK_BOX)
-            .ok()?;
-        let oh = layout.GetOverhangMetrics().ok()?;
-        let left = -oh.left;
-        let top = -oh.top;
-        let right = INK_BOX + oh.right;
-        let bottom = INK_BOX + oh.bottom;
-        Some(Ink {
+    c.text(
+        text,
+        font,
+        &Rect {
             left,
-            top,
-            width: (right - left).max(0.0),
-            height: (bottom - top).max(0.0),
-        })
-    }
-}
-
-/// Width of `text` in DIPs when rendered with `format`.
-fn measure(dwrite: &IDWriteFactory, format: &IDWriteTextFormat, text: &str) -> f32 {
-    if text.is_empty() {
-        return 0.0;
-    }
-    unsafe {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout) = dwrite.CreateTextLayout(&units, format, 8192.0, 512.0) else {
-            return 0.0;
-        };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        if layout.GetMetrics(&mut m).is_err() {
-            return 0.0;
-        }
-        m.widthIncludingTrailingWhitespace
-    }
-}
-
-/// Get (or create) the per-target D2D bitmap for an icon.
-unsafe fn icon_bitmap(
-    rt: &ID2D1RenderTarget,
-    cache: &mut HashMap<usize, ID2D1Bitmap>,
-    icon: &Arc<Icon>,
-) -> Option<ID2D1Bitmap> {
-    let key = Arc::as_ptr(icon) as usize;
-    if let Some(b) = cache.get(&key) {
-        return Some(b.clone());
-    }
-    unsafe {
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            // No wrapping, so the right edge only needs to be far away.
+            right: left + 1.0e5,
+            ..*rect
+        },
+        p.text,
+    );
+    if let Some(focus) = focus
+        && focus.caret_visible
+    {
+        let cx = left + caret_x + 1.0;
+        c.fill(
+            &Rect {
+                left: cx,
+                top: mid - focus.caret_half,
+                right: cx + CARET_W,
+                bottom: mid + focus.caret_half,
             },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let bmp = rt
-            .CreateBitmap(
-                D2D_SIZE_U {
-                    width: icon.width,
-                    height: icon.height,
-                },
-                Some(icon.bgra.as_ptr() as *const core::ffi::c_void),
-                icon.width * 4,
-                &props,
-            )
-            .ok()?;
-        cache.insert(key, bmp.clone());
-        Some(bmp)
-    }
-}
-
-unsafe fn draw_text(
-    rt: &ID2D1RenderTarget,
-    text: &str,
-    format: &IDWriteTextFormat,
-    rect: &D2D_RECT_F,
-    brush: &ID2D1SolidColorBrush,
-) {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
-        rt.DrawText(
-            &units,
-            format,
-            rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
+            p.text,
         );
     }
+    c.unclip();
 }

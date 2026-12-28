@@ -1,43 +1,34 @@
 //! The application index: every launchable app with its icon, built out of
 //! process and kept on disk.
 //!
-//! Enumerating the shell's AppsFolder and extracting icons drags some forty
-//! DLLs into whichever process does it - `windows.storage`, the state
-//! repository, the imaging stack - and they never unload. Measured in a bare
-//! process: 1.7 MB private before, 5.5 MB after enumerating names alone,
-//! 7.6 MB once icons are extracted too. So the launcher never does either.
-//! A helper - this same exe run with [`HELPER_FLAG`] - does the work, writes
-//! the result to [`path`], and exits; the launcher reads the file, which is
-//! one allocation and touches no new library.
+//! Listing the apps is [`crate::apps`], and costs more than the launcher
+//! should pay. On Windows, enumerating the shell's AppsFolder and extracting
+//! icons drags some forty DLLs into whichever process does it -
+//! `windows.storage`, the state repository, the imaging stack - and they
+//! never unload. Measured in a bare process: 1.7 MB private before, 5.5 MB
+//! after enumerating names alone, 7.6 MB once icons are extracted too. On
+//! Linux it is hundreds of small files to read, and an SVG library. So the
+//! launcher never does either. A helper - this same exe run with
+//! [`HELPER_FLAG`] - does the work, writes the result to [`path`], and exits;
+//! the launcher reads the file, which is one allocation and touches no new
+//! library.
 //!
 //! On every start the launcher loads the previous index immediately, so the
 //! first summon already has everything, and runs the helper in the
 //! background to pick up installs and removals. `Apex: Reload` runs it too.
-//! The file lives beside the launch history in `%LOCALAPPDATA%\apex`:
-//! machine-local, rebuilt on demand, safe to delete.
+//! The file lives beside the launch history: machine-local, rebuilt on
+//! demand, safe to delete.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Com::{
-    COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree,
-};
-use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIID_APPLICATION,
-    SIID_FOLDER,
-};
-
+use crate::apps;
 use crate::icon;
-use crate::plugin::Icon;
+use crate::plugin::{Icon, Stock};
 
 /// Command-line flag that turns the exe into the index helper.
 pub const HELPER_FLAG: &str = "--index";
-
-/// What counts as launchable in a user-added source folder: programs,
-/// shortcuts, and every kind of script apex runs (`crate::script`).
-const SOURCE_EXTENSIONS: [&str; 8] = ["exe", "lnk", "bat", "cmd", "ps1", "sh", "py", "pyw"];
 
 /// How long the launcher waits for the helper before giving up on it.
 /// Indexing takes about a second; this only matters if the shell hangs.
@@ -55,8 +46,9 @@ pub struct IndexedApp {
     /// Display name as shown in the Start menu, or the file stem for a
     /// source-folder entry.
     pub name: String,
-    /// AppsFolder parsing name, launched as `shell:AppsFolder\<id>`; or the
-    /// full path of a source-folder file.
+    /// What [`crate::apps`] launches it by: on Windows its AppsFolder
+    /// parsing name, on Linux the id of its `.desktop` file - or, for either,
+    /// the full path of a source-folder file.
     pub app_id: String,
     pub icon: Option<Arc<Icon>>,
 }
@@ -64,15 +56,14 @@ pub struct IndexedApp {
 #[derive(Default)]
 pub struct AppIndex {
     pub apps: Vec<IndexedApp>,
-    /// The shell's generic application icon, for entries without their own.
+    /// The generic application icon, for entries without their own.
     pub fallback: Option<Arc<Icon>>,
-    /// The shell's folder icon, for the source-folder listing.
+    /// The folder icon, for the source-folder listing.
     pub folder: Option<Arc<Icon>>,
 }
 
 pub fn path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("apex").join("index.bin"))
+    Some(crate::config::state_dir()?.join("index.bin"))
 }
 
 /// The index as last written by the helper, if there is one and it parses.
@@ -92,13 +83,8 @@ pub fn load() -> Option<AppIndex> {
 /// Entry point for `apex --index`: build the index and write it.
 ///
 /// Runs before anything else in `main` - no config, no single-instance
-/// mutex, no window - so a helper never interferes with the launcher.
+/// check, no window - so a helper never interferes with the launcher.
 pub fn helper_main() {
-    unsafe {
-        // MTA: this process never pumps messages, and STA COM without a pump
-        // can deadlock inside shell calls (icon extraction did exactly that).
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-    }
     let started = Instant::now();
     let sources = crate::config::Config::load().list_values(crate::config::SOURCES);
     let index = build(&sources);
@@ -115,20 +101,27 @@ pub fn helper_main() {
 /// Run the helper and wait for it. Returns whether it finished cleanly, in
 /// which case [`load`] returns what it wrote.
 pub fn run_helper() -> bool {
-    use std::os::windows::process::CommandExt;
-    /// CREATE_NO_WINDOW: debug builds are console apps, and a console
-    /// flashing up at every start would be absurd.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+    // The program that is running, even once an update has replaced its file.
+    #[cfg(not(windows))]
+    let exe = PathBuf::from("/proc/self/exe");
+    #[cfg(windows)]
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let child = std::process::Command::new(&exe)
+    let mut helper = std::process::Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// CREATE_NO_WINDOW: debug builds are console apps, and a console
+        /// flashing up at every start would be absurd.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        helper.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = helper
         .arg(HELPER_FLAG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -156,63 +149,26 @@ pub fn run_helper() -> bool {
 
 // ---- building (helper process) ------------------------------------------
 
-/// Enumerate and extract everything. This is the expensive, DLL-loading
-/// part, and the reason the helper exists; the launcher only calls it as a
-/// last resort when the helper cannot be run at all.
+/// Enumerate and extract everything. This is the expensive part, and the
+/// reason the helper exists; the launcher only calls it as a last resort when
+/// the helper cannot be run at all.
 pub fn build(sources: &[String]) -> AppIndex {
-    // Extracted once and shared by every entry that has no icon of its own,
-    // so the fallback costs one bitmap rather than one per app.
-    let fallback = icon::stock(SIID_APPLICATION).map(Arc::new);
-    let mut apps = Vec::new();
-    if let Err(e) = unsafe { enum_apps_folder(&mut apps, fallback.as_ref()) } {
-        crate::dlog!("index: AppsFolder enumeration failed: {e}");
-    }
+    let mut apps = apps::list();
     for dir in sources {
-        scan_source(dir, &mut apps, fallback.as_ref());
+        scan_source(&crate::config::source_dir(dir), &mut apps);
     }
-    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.name.clone()));
     apps.dedup_by(|a, b| a.name == b.name && a.app_id == b.app_id);
+    // Shared by every entry that has no icon of its own, so the fallback
+    // costs one bitmap rather than one per app.
+    let fallback = icon::stock(Stock::Application).map(Arc::new);
+    for app in apps.iter_mut().filter(|a| a.icon.is_none()) {
+        app.icon = fallback.clone();
+    }
     AppIndex {
         apps,
         fallback,
-        folder: icon::stock(SIID_FOLDER).map(Arc::new),
-    }
-}
-
-unsafe fn enum_apps_folder(
-    out: &mut Vec<IndexedApp>,
-    fallback: Option<&Arc<Icon>>,
-) -> windows::core::Result<()> {
-    unsafe {
-        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
-        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
-        loop {
-            let mut batch: [Option<IShellItem>; 16] = Default::default();
-            let mut fetched = 0u32;
-            let _ = items.Next(&mut batch, Some(&mut fetched));
-            if fetched == 0 {
-                break;
-            }
-            for item in batch.iter().take(fetched as usize).flatten() {
-                let Ok(name) = display_name(item, SIGDN_NORMALDISPLAY) else {
-                    continue;
-                };
-                let Ok(app_id) = display_name(item, SIGDN_PARENTRELATIVEPARSING) else {
-                    continue;
-                };
-                if name.is_empty() || app_id.is_empty() {
-                    continue;
-                }
-                out.push(IndexedApp {
-                    name,
-                    app_id,
-                    icon: icon::from_shell_item(item)
-                        .map(Arc::new)
-                        .or_else(|| fallback.cloned()),
-                });
-            }
-        }
-        Ok(())
+        folder: icon::stock(Stock::Folder).map(Arc::new),
     }
 }
 
@@ -220,7 +176,7 @@ unsafe fn enum_apps_folder(
 ///
 /// One level only, deliberately: a source pointed at a deep tree - or at a
 /// drive root by mistake - would otherwise stall indexing.
-fn scan_source(dir: &str, out: &mut Vec<IndexedApp>, fallback: Option<&Arc<Icon>>) {
+fn scan_source(dir: &str, out: &mut Vec<IndexedApp>) {
     let Ok(listing) = std::fs::read_dir(dir) else {
         crate::dlog!("index: source unreadable, skipping: {dir}");
         return;
@@ -228,11 +184,7 @@ fn scan_source(dir: &str, out: &mut Vec<IndexedApp>, fallback: Option<&Arc<Icon>
     let mut found = 0usize;
     for entry in listing.flatten() {
         let path = entry.path();
-        let is_launchable = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| SOURCE_EXTENSIONS.iter().any(|w| ext.eq_ignore_ascii_case(w)));
-        if !is_launchable || !path.is_file() {
+        if !path.is_file() || !apps::is_launchable(&path) {
             continue;
         }
         let (Some(name), Some(full)) = (path.file_stem().and_then(|s| s.to_str()), path.to_str())
@@ -242,22 +194,11 @@ fn scan_source(dir: &str, out: &mut Vec<IndexedApp>, fallback: Option<&Arc<Icon>
         out.push(IndexedApp {
             name: name.to_string(),
             app_id: full.to_string(),
-            icon: icon::from_path(full)
-                .map(Arc::new)
-                .or_else(|| fallback.cloned()),
+            icon: icon::from_path(full).map(Arc::new),
         });
         found += 1;
     }
     crate::dlog!("index: source {dir} contributed {found} entries");
-}
-
-unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<String> {
-    unsafe {
-        let pw = item.GetDisplayName(kind)?;
-        let s = pw.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(pw.0 as *const _));
-        Ok(s)
-    }
 }
 
 // ---- file format ----------------------------------------------------------
@@ -275,16 +216,7 @@ unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<
 
 fn save(index: &AppIndex) -> std::io::Result<()> {
     let path = path().ok_or(std::io::ErrorKind::NotFound)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written beside the target and renamed into place, so a launcher
-    // reading concurrently sees either the old file or the new one.
-    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, encode(index))?;
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::config::write_file(&path, &encode(index))
 }
 
 fn encode(index: &AppIndex) -> Vec<u8> {
@@ -552,86 +484,5 @@ mod tests {
         huge[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(decode(&huge).is_none());
         assert!(decode(b"").is_none());
-    }
-
-    /// Which step loads the imaging and shell DLLs - the measurement the
-    /// helper process exists for. Run by hand:
-    ///
-    /// `cargo test -- --ignored which_step_loads_shell_dlls --nocapture`
-    #[test]
-    #[ignore]
-    fn which_step_loads_shell_dlls() {
-        use windows::Win32::Foundation::HMODULE;
-        use windows::Win32::System::ProcessStatus::{
-            K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo,
-            PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-        };
-        use windows::Win32::System::Threading::GetCurrentProcess;
-
-        fn modules() -> Vec<String> {
-            unsafe {
-                let proc = GetCurrentProcess();
-                let mut mods = vec![HMODULE::default(); 512];
-                let mut needed = 0u32;
-                let _ = K32EnumProcessModules(
-                    proc,
-                    mods.as_mut_ptr(),
-                    (mods.len() * size_of::<HMODULE>()) as u32,
-                    &mut needed,
-                );
-                let n = (needed as usize / size_of::<HMODULE>()).min(mods.len());
-                let mut out: Vec<String> = mods[..n]
-                    .iter()
-                    .map(|m| {
-                        let mut buf = [0u16; 520];
-                        let len = K32GetModuleFileNameExW(Some(proc), Some(*m), &mut buf) as usize;
-                        let full = String::from_utf16_lossy(&buf[..len]);
-                        full.rsplit('\\').next().unwrap_or(&full).to_lowercase()
-                    })
-                    .collect();
-                out.sort();
-                out
-            }
-        }
-        fn private_mb() -> f64 {
-            unsafe {
-                let mut c = PROCESS_MEMORY_COUNTERS_EX {
-                    cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-                    ..Default::default()
-                };
-                let _ = K32GetProcessMemoryInfo(
-                    GetCurrentProcess(),
-                    &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
-                    c.cb,
-                );
-                c.PrivateUsage as f64 / 1e6
-            }
-        }
-        fn report(stage: &str, before: &[String]) -> Vec<String> {
-            let now = modules();
-            let added: Vec<&String> = now.iter().filter(|m| !before.contains(m)).collect();
-            eprintln!(
-                "== {stage}: {} modules, {:.1} MB private, added {:?}",
-                now.len(),
-                private_mb(),
-                added
-            );
-            now
-        }
-
-        let m0 = report("start", &[]);
-        let loaded = load();
-        let m1 = report(
-            &format!("after load() ({} apps)", loaded.map_or(0, |i| i.apps.len())),
-            &m0,
-        );
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let mut apps = Vec::new();
-        let _ = unsafe { enum_apps_folder(&mut apps, None) };
-        let m2 = report(&format!("after enumerating {} apps", apps.len()), &m1);
-        let _ = icon::stock(SIID_APPLICATION);
-        report("after icon::stock", &m2);
     }
 }

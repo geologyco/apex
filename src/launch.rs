@@ -136,6 +136,9 @@ pub fn open_as_admin(target: &str) -> bool {
     start_as_admin(target, "", "", Show::Normal)
 }
 
+/// What [`reveal`] is called in the actions panel.
+pub const REVEAL_LABEL: &str = "Open in Explorer";
+
 /// Show the file at `path` selected in an Explorer window. An Explorer
 /// started by an elevated apex hands the request to the desktop's own,
 /// which runs as the user.

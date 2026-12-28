@@ -30,7 +30,7 @@ pub fn ensure(config: &Config) {
         return;
     };
     ensure_start_menu(config.general_flag("start_menu", true), &exe);
-    ensure_logon_task(config.general_flag("start_on_startup", true), &exe);
+    ensure_logon_task(config.start_on_startup(), &exe);
     // Apex used to start via the Run key; a requireAdministrator exe cannot,
     // so remove any leftover value from an older install - the task is the
     // only startup path now.

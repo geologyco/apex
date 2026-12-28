@@ -14,6 +14,15 @@ pub struct Icon {
     pub bgra: Vec<u8>,
 }
 
+/// The generic icons, for rows with no program of their own behind them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stock {
+    Application,
+    Folder,
+    Internet,
+    Script,
+}
+
 /// A single search result row.
 pub struct ResultItem {
     /// Id of the plugin that produced this item.
@@ -67,8 +76,9 @@ impl Aliases {
 
     /// The alias pointing at `target`, if any. Targets compare
     /// case-insensitively: quicklink keys are lower-cased by the config
-    /// parser while a hand-written alias value may not be, and app ids are
-    /// Windows paths and AppUserModelIDs, which are case-insensitive anyway.
+    /// parser while a hand-written alias value may not be, and on Windows
+    /// app ids are paths and AppUserModelIDs, which are case-insensitive
+    /// anyway.
     pub fn of(&self, target: &str) -> Option<String> {
         self.lock()
             .iter()
@@ -126,7 +136,7 @@ impl FormField {
 
 /// Operations a plugin can ask for but cannot carry out itself, because they
 /// need the window handle or the process.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ShellCommand {
     Quit,
     Restart,

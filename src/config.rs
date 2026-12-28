@@ -1,4 +1,5 @@
-//! User configuration: `%APPDATA%\apex\config.toml`.
+//! User configuration: `%APPDATA%\apex\config.toml`, or
+//! `~/.config/apex/config.toml` on Linux.
 //!
 //! Hand-rolled parser for a small TOML subset - `[section]`, `key = value`,
 //! `#` comments, quoted strings, booleans. No dependencies, no allocation
@@ -6,7 +7,7 @@
 //! so the options are discoverable.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Config section listing extra folders to index.
 pub const SOURCES: &str = "sources";
@@ -17,12 +18,18 @@ pub const SCRIPTS: &str = "scripts";
 /// The script folders when the file has no `[scripts]` section: the folder
 /// dotfiles keeps apex's scripts in, so every machine sharing that repo gets
 /// them without a line of config.
+#[cfg(windows)]
 pub const DEFAULT_SCRIPT_FOLDERS: [&str; 1] = [r"~\dotfiles\windows\scripts\apex"];
+#[cfg(not(windows))]
+pub const DEFAULT_SCRIPT_FOLDERS: [&str; 1] = ["~/dotfiles/linux/scripts/apex"];
 
 // MOD_CONTROL / VK_ESCAPE as plain integers to keep this module POD.
 pub const DEFAULT_HOTKEY_MODS: u32 = 0x0002;
 pub const DEFAULT_HOTKEY_VK: u32 = 0x1B;
 
+#[cfg(not(windows))]
+const DEFAULT_FILE: &str = include_str!("linux/config.toml");
+#[cfg(windows)]
 const DEFAULT_FILE: &str = r#"# Apex configuration
 # Changes take effect on restart.
 
@@ -120,12 +127,49 @@ commands = true
 #   1 = 'search/C:\Windows\system32\some-tool.exe'
 "#;
 
+/// What a script's window does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Window {
+    /// There is none: the script runs in the background.
+    #[default]
+    Hidden,
+    /// A terminal that stays open after the script ends, at a prompt in its
+    /// folder, so its output can be read.
+    Keep,
+    /// A terminal that closes when the script ends.
+    Close,
+}
+
+impl Window {
+    /// A quicklink's `window` setting. Empty is the default.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "hidden" => Some(Self::Hidden),
+            "keep" => Some(Self::Keep),
+            "close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    /// As written to the config: nothing, for the default.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Hidden => "",
+            Self::Keep => "keep",
+            Self::Close => "close",
+        }
+    }
+}
+
 pub struct Config {
     values: HashMap<(String, String), String>,
     /// Every `[section]` the file names, empty ones included - which
     /// `values` has no trace of.
     sections: HashSet<String>,
+    // On Linux the compositor owns the hotkey: it runs `apex`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub hotkey_mods: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub hotkey_vk: u32,
 }
 
@@ -158,6 +202,12 @@ impl Config {
     /// Boolean from the `[general]` section with a default.
     pub fn general_flag(&self, key: &str, default: bool) -> bool {
         self.flag("general", key, default)
+    }
+
+    /// Whether apex starts by itself at sign-in. Off on Linux unless asked
+    /// for, since there the compositor's own config usually starts things.
+    pub fn start_on_startup(&self) -> bool {
+        self.general_flag("start_on_startup", cfg!(windows))
     }
 
     /// Boolean from any section with a default.
@@ -477,8 +527,48 @@ pub fn remove_quicklink_file(slug: &str) {
 
 fn edit_config_file(edit: impl Fn(&str) -> String) {
     let Some(path) = config_path() else { return };
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_FILE.to_string());
-    let _ = std::fs::write(&path, edit(&text));
+    let Some(text) = read_config(&path) else {
+        return;
+    };
+    if let Err(e) = write_file(&path, edit(&text).as_bytes()) {
+        crate::dlog!("config: could not write {}: {e}", path.display());
+    }
+}
+
+/// The config as it is on disk, or the default one while there is none.
+/// `None` when there is one that cannot be read, which must then never be
+/// written over.
+fn read_config(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DEFAULT_FILE.to_string()),
+        Err(e) => {
+            crate::dlog!("config: could not read {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Write a whole file in one step, so nothing ever reads half of one and a
+/// crash or a full disk leaves the old one as it was. A symlink is written
+/// through, not over: the config often is one, into a dotfiles repo.
+pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let Ok(target) = std::fs::canonicalize(path) else {
+        // Nothing there yet to lose.
+        return std::fs::write(path, bytes);
+    };
+    let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| {
+        std::fs::set_permissions(&tmp, std::fs::metadata(&target)?.permissions())?;
+        // Windows refuses while some other program has the old file open.
+        std::fs::rename(&tmp, &target).or_else(|_| std::fs::write(&target, bytes))
+    });
+    // Gone already, unless one of those failed.
+    let _ = std::fs::remove_file(&tmp);
+    written
 }
 
 pub fn upsert_alias_file(alias: &str, app_id: &str) {
@@ -518,17 +608,38 @@ pub fn sanitize_value(text: &str) -> String {
 }
 
 /// A folder or file path from the config, ready to use: `~` and `%NAME%`
-/// expanded, and `/` as `\`.
+/// expanded, and the separators this system's.
 pub fn expand_path(path: &str) -> String {
-    expand_env(&expand_home(path.trim())).replace('/', "\\")
+    let path = expand_env(&expand_home(path.trim()));
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
+/// A `[sources]` folder, ready to use. Its separators stay as written: the
+/// paths of what is in it, which history and aliases key on, begin with it.
+pub fn source_dir(path: &str) -> String {
+    expand_env(&expand_home(path))
+}
+
+/// Whether two paths name the same file, as far as spelling goes: Windows
+/// takes no notice of case.
+pub fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 /// `text` with a leading `~` - alone, or before a `\` or `/` - replaced by
-/// the user's profile folder.
+/// the user's home folder.
 pub fn expand_home(text: &str) -> String {
     match text.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['\\', '/']) => {
-            match std::env::var("USERPROFILE") {
+            match std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
                 Ok(home) => format!("{home}{rest}"),
                 Err(_) => text.to_string(),
             }
@@ -561,22 +672,37 @@ pub fn expand_env(text: &str) -> String {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("apex").join("config.toml"))
+    Some(base_dir("APPDATA", "XDG_CONFIG_HOME", ".config")?.join("config.toml"))
+}
+
+/// The folder for what apex keeps for itself on this machine: the launch
+/// history and the application index.
+pub fn state_dir() -> Option<PathBuf> {
+    base_dir("LOCALAPPDATA", "XDG_STATE_HOME", ".local/state")
+}
+
+/// Apex's folder in one of the system's base folders: the Windows variable
+/// that names it, or the XDG one with its default under the home folder.
+fn base_dir(windows: &str, xdg: &str, fallback: &str) -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os(windows)?)
+    } else {
+        // The spec has a relative path ignored.
+        std::env::var_os(xdg)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback)))?
+    };
+    Some(base.join("apex"))
 }
 
 fn read_or_create() -> Option<String> {
     let path = config_path()?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(_) => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, DEFAULT_FILE);
-            Some(DEFAULT_FILE.to_string())
-        }
+    let text = read_config(&path)?;
+    if !path.exists() {
+        let _ = write_file(&path, text.as_bytes());
     }
+    Some(text)
 }
 
 fn parse(text: &str) -> HashMap<(String, String), String> {
@@ -727,8 +853,7 @@ mod tests {
         assert_eq!(cfg.hotkey_mods, DEFAULT_HOTKEY_MODS);
         assert_eq!(cfg.hotkey_vk, DEFAULT_HOTKEY_VK);
         assert!(cfg.plugin_enabled("search"));
-        assert!(cfg.general_flag("start_menu", true));
-        assert!(cfg.general_flag("start_on_startup", true));
+        assert_eq!(cfg.start_on_startup(), cfg!(windows));
         assert!(cfg.acrylic());
         // Animation ships off; the default file states it explicitly.
         assert!(!cfg.flag("appearance", "animation", true));
@@ -864,6 +989,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn writing_a_file_goes_through_a_link_and_keeps_its_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/write-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (real, link) = (dir.join("dotfiles/apex.toml"), dir.join("config.toml"));
+        write_file(&real, b"one").unwrap();
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        write_file(&link, b"two").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"two");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Nothing of how it was done is left.
+        assert_eq!(std::fs::read_dir(real.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn config_paths_expand_home_variables_and_slashes() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(expand_path("~/x/"), format!("{home}/x/"));
+        // As one written on Windows has it.
+        assert_eq!(expand_path(r"~\x\y z"), format!("{home}/x/y z"));
+        assert_eq!(expand_path("~"), home);
+        assert_eq!(expand_path(" %HOME%/x "), format!("{home}/x"));
+        assert_eq!(expand_path("~user/x"), "~user/x");
+        assert_eq!(expand_path("/a~b"), "/a~b");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn config_paths_expand_home_variables_and_slashes() {
         let home = std::env::var("USERPROFILE").unwrap();
         let root = std::env::var("SystemRoot").unwrap();
@@ -885,16 +1044,18 @@ mod tests {
 
     #[test]
     fn unset_variables_and_stray_percents_are_left_as_written() {
-        let root = std::env::var("SystemRoot").unwrap();
+        let path = std::env::var("PATH").unwrap();
         assert_eq!(expand_env("100%"), "100%");
         assert_eq!(expand_env("a%%b"), "a%%b");
         assert_eq!(expand_env("%APEX_SURELY_UNSET%"), "%APEX_SURELY_UNSET%");
         assert_eq!(
-            expand_env("%APEX_SURELY_UNSET%%SystemRoot%"),
-            format!("%APEX_SURELY_UNSET%{root}")
+            expand_env("%APEX_SURELY_UNSET%%PATH%"),
+            format!("%APEX_SURELY_UNSET%{path}")
         );
-        // Names are case-insensitive, as on Windows.
-        assert_eq!(expand_env("x%systemroot%y"), format!("x{root}y"));
+        // Windows takes no notice of a name's case.
+        if cfg!(windows) {
+            assert_eq!(expand_env("x%path%y"), format!("x{path}y"));
+        }
     }
 
     #[test]
@@ -1030,5 +1191,17 @@ mod tests {
         assert_eq!(parse_mods("win+alt"), Some(0x9));
         assert_eq!(parse_mods("none"), Some(0));
         assert_eq!(parse_mods("hyper"), None);
+    }
+
+    #[test]
+    fn the_window_setting_reads_three_ways_and_defaults_to_hidden() {
+        assert_eq!(Window::parse(""), Some(Window::Hidden));
+        assert_eq!(Window::parse(" Hidden "), Some(Window::Hidden));
+        assert_eq!(Window::parse("KEEP"), Some(Window::Keep));
+        assert_eq!(Window::parse("close"), Some(Window::Close));
+        assert_eq!(Window::parse("kep"), None);
+        // The default is never written to the config.
+        assert_eq!(Window::Hidden.setting(), "");
+        assert_eq!(Window::parse(Window::Keep.setting()), Some(Window::Keep));
     }
 }

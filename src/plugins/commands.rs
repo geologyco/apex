@@ -11,10 +11,6 @@
 
 use std::sync::Arc;
 
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
-
 use crate::config;
 use crate::fuzzy;
 use crate::icon;
@@ -64,7 +60,7 @@ impl Command {
 /// Hidden keywords exist because the obvious search term is often not in the
 /// label: "startup" appears nowhere in "Toggle Start at Login".
 fn all() -> Vec<Command> {
-    vec![
+    let mut all = vec![
         Command::new("reload", "Apex: Reload", "refresh rescan reindex"),
         Command::new("restart", "Apex: Restart", "relaunch"),
         Command::new("quit", "Apex: Quit", "exit close kill"),
@@ -101,7 +97,10 @@ fn all() -> Vec<Command> {
             "Apex: Clear Launch History",
             "frecency reset forget ranking",
         ),
-    ]
+    ];
+    // Only Windows has a tray.
+    all.retain(|c| cfg!(windows) || c.id != "tray");
+    all
 }
 
 pub struct Commands {
@@ -230,11 +229,11 @@ impl Plugin for Commands {
             .map(|f| config::sanitize_value(&f.value))
             .unwrap_or_default();
         // Reopen the form rather than writing a source that indexes nothing.
-        if path.is_empty() || !std::path::Path::new(&path).is_dir() {
+        if path.is_empty() || !std::path::Path::new(&config::source_dir(&path)).is_dir() {
             return source_form("Folder not found", &path);
         }
         let mut sources = config::Config::load().list_values(config::SOURCES);
-        if !sources.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
+        if !sources.iter().any(|s| config::same_path(s, &path)) {
             sources.push(path);
             config::set_list_file(config::SOURCES, &sources);
         }
@@ -251,7 +250,8 @@ fn source_form(title: &str, value: &str) -> ActionResult {
     }
 }
 
-/// Open `config.toml` in the default editor. Also used by the tray menu.
+/// Open `config.toml` in the default editor, from the tray menu.
+#[cfg(windows)]
 pub fn open_config_file() {
     open_config(false);
 }
@@ -266,31 +266,13 @@ fn open_config(folder: bool) {
     } else {
         path
     };
-    let wide: Vec<u16> = target
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let inst = ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-        if inst.0 as isize <= 32 {
-            crate::dlog!("commands: failed to open {}", target.display());
-        }
-    }
+    crate::launch::open(&target.to_string_lossy(), None);
 }
 
-/// Flip `[general] start_on_startup` and apply it straight away, so the Run
-/// key matches the file without waiting for a restart.
+/// Flip `[general] start_on_startup` and apply it straight away, so what
+/// starts apex matches the file without waiting for a restart.
 fn toggle_startup() {
-    let enabled = config::Config::load().general_flag("start_on_startup", true);
+    let enabled = config::Config::load().start_on_startup();
     config::set_general_flag_file("start_on_startup", !enabled);
     crate::setup::ensure(&config::Config::load());
 }
@@ -355,6 +337,9 @@ mod tests {
             ("startup", "startup"),
             ("clear history", "clear_history"),
         ] {
+            if id == "tray" && cfg!(not(windows)) {
+                continue;
+            }
             let hits = find(q);
             assert!(
                 hits.first().map(String::as_str) == Some(id),

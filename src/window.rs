@@ -40,8 +40,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-use crate::app::{App, Mode, UiOutcome};
-use crate::editor::{Edit, Motion};
+use crate::app::{App, Key, UiOutcome};
+use crate::editor::Edit;
 use crate::plugin::ShellCommand;
 use crate::render;
 
@@ -49,9 +49,6 @@ const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
 /// Drives the summon animation; fires as fast as USER timers go (~10ms).
 const ANIM_TIMER_ID: usize = 2;
-/// Length of the summon animation. Short enough that typing straight
-/// after the hotkey never feels held up - input is live from frame one.
-const SUMMON_MS: u128 = 110;
 const HOTKEY_ID: i32 = 1;
 
 /// Posted by the keyboard hook when the hotkey combo fires.
@@ -60,6 +57,8 @@ const WM_APP_TOGGLE: u32 = WM_APP + 1;
 const WM_APP_DISMISS: u32 = WM_APP + 2;
 /// Tray icon callback; the mouse event arrives in lparam.
 const WM_APP_TRAY: u32 = WM_APP + 3;
+/// Posted by [`list_changed`].
+const WM_APP_LIST: u32 = WM_APP + 4;
 
 const TRAY_UID: u32 = 1;
 // Tray menu command ids.
@@ -105,8 +104,17 @@ static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static APP_ICON: AtomicIsize = AtomicIsize::new(0);
 /// Whether the tray icon is currently registered.
 static TRAY_SHOWN: AtomicBool = AtomicBool::new(false);
-/// Last WM_MOUSEMOVE lparam, so a stationary pointer is not treated as hover.
-static LAST_MOUSE: AtomicIsize = AtomicIsize::new(-1);
+
+/// Something the list draws from has been read anew: bring the window up to
+/// date. For the background threads that did the reading.
+pub fn list_changed() {
+    let hwnd = HWND(HOOK_HWND.load(Relaxed) as *mut core::ffi::c_void);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_LIST, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 pub fn run(config: &crate::config::Config) -> Result<()> {
     unsafe {
@@ -588,9 +596,9 @@ unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
 
 /// Draw the current state and put it on screen.
 ///
-/// Draws the frame into the renderer's DIB, first resizing the window to the
+/// Draws the frame into the canvas's DIB, first resizing the window to the
 /// frame if the content height changed, then pumps a synchronous `WM_PAINT`
-/// that copies the DIB in (`Renderer::blit`). That `UpdateWindow` is issued
+/// that copies the DIB in (`Canvas::blit`). That `UpdateWindow` is issued
 /// only after this function's `App` borrow is over, because `WM_PAINT`
 /// fetches the `App` again. Called directly wherever the old design
 /// invalidated; each call is well under a millisecond.
@@ -604,21 +612,12 @@ unsafe fn repaint(hwnd: HWND) {
             return;
         }
 
-        // Animation progress, eased so the motion settles rather than stops.
-        let (opacity, scale) = match app.summon {
-            Some(started) if app.animate => {
-                let t = (started.elapsed().as_millis() as f32 / SUMMON_MS as f32).min(1.0);
-                if t >= 1.0 {
-                    app.summon = None;
-                    let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
-                }
-                let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-                // Fade only: the window is painted in place, so a scale
-                // would mean moving the window every frame.
-                (0.6 + 0.4 * eased, 1.0)
-            }
-            _ => (1.0, 1.0),
-        };
+        // Fade only: the window is painted in place, so a scale would mean
+        // moving the window every frame.
+        let opacity = app.opacity();
+        if app.summon.is_none() {
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+        }
 
         let scale_px = app.dpi / 96.0;
         let width = (render::WINDOW_WIDTH * scale_px) as u32;
@@ -643,50 +642,17 @@ unsafe fn repaint(hwnd: HWND) {
             height,
             dpi: app.dpi,
             opacity,
-            scale,
         };
-        // The frame below borrows the whole App, so the renderer leaves it
-        // while it draws, and goes back before the paint that blits from it.
+        // The frame borrows the whole App, so the renderer leaves it while
+        // it draws, and goes back before the paint that blits from it.
         let Some(mut renderer) = app.renderer.take() else {
             return;
         };
-        let panel = match &app.mode {
-            Mode::Search => None,
-            Mode::Actions { actions, selected } => Some(render::PanelView::Actions {
-                actions,
-                selected: *selected,
-            }),
-            Mode::TextInput { prompt, buffer, .. } => {
-                Some(render::PanelView::TextInput { prompt, buffer })
-            }
-            Mode::Form {
-                title,
-                fields,
-                focused,
-                ..
-            } => Some(render::PanelView::Form {
-                title,
-                fields,
-                focused: *focused,
-            }),
-        };
-        let frame = render::Frame {
-            query: &app.query,
-            args: app.arg_fields(),
-            arg_focus: app.arg_focus(),
-            caret_visible: app.caret_visible,
-            results: &app.results,
-            selected: app.selected,
-            sections: &app.sections,
-            dimmed: &app.dimmed,
-            enter_hint: app.enter_hint(),
-            scroll: app.scroll,
-            panel,
-        };
-        renderer.present(hwnd, &frame, &place);
+        renderer.draw(&app.frame(), &place);
         app.renderer = Some(renderer);
         // Pump the paint now that the App borrow above is done: WM_PAINT
-        // fetches the App again to copy the frame in (see `Renderer::blit`).
+        // fetches the App again to copy the frame in (see `Canvas::blit`).
+        let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
     }
 }
@@ -699,17 +665,6 @@ unsafe fn nudge_caret(hwnd: HWND) {
             app.caret_visible = true;
         }
         SetTimer(Some(hwnd), CARET_TIMER_ID, CARET_BLINK_MS, None);
-    }
-}
-
-/// Apply a text edit to the focused field and show the result.
-unsafe fn apply_edit(hwnd: HWND, edit: Edit) {
-    unsafe {
-        if let Some(app) = app_mut(hwnd) {
-            app.edit(edit);
-        }
-        nudge_caret(hwnd);
-        repaint(hwnd);
     }
 }
 
@@ -760,6 +715,14 @@ unsafe extern "system" fn wndproc(
                 dismiss(hwnd);
                 LRESULT(0)
             }
+            // While hidden there is nothing to do: showing reads it all.
+            WM_APP_LIST if VISIBLE.load(Relaxed) => {
+                if let Some(app) = app_mut(hwnd) {
+                    app.list_changed();
+                }
+                repaint(hwnd);
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 on_keydown(hwnd, VIRTUAL_KEY(wparam.0 as u16));
                 LRESULT(0)
@@ -788,7 +751,7 @@ unsafe extern "system" fn wndproc(
                 if let Some(app) = app_mut(hwnd)
                     && let Some(r) = app.renderer.as_ref()
                 {
-                    r.blit(hdc);
+                    r.canvas.blit(hdc);
                 }
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
@@ -801,55 +764,20 @@ unsafe extern "system" fn wndproc(
             // DWM flattens the backdrop on an "inactive" window; always render
             // as active. lparam -1 skips the (empty) frame repaint.
             WM_NCACTIVATE => DefWindowProcW(hwnd, msg, WPARAM(1), LPARAM(-1)),
-            // Hover to highlight. Guarded on the cursor actually having
-            // moved: showing the window under a stationary pointer emits
-            // WM_MOUSEMOVE, which would otherwise yank the selection away
-            // from the top row before the user has touched anything. Not
-            // while an argument is being typed, either: the fields belong
-            // to the selected row, so a nudge of the mouse would take what
-            // was typed with it.
             WM_MOUSEMOVE => {
-                // A scrollbar drag in progress: the pointer owns the thumb
-                // (the mouse is captured, so this arrives even off-window).
-                if let Some(app) = app_mut(hwnd)
-                    && app.scroll_drag.is_some()
-                {
-                    let (_, y) = client_dips(hwnd, lparam);
-                    if app.scrollbar_drag(y) {
-                        repaint(hwnd);
-                    }
-                    return LRESULT(0);
-                }
-                let pos = lparam.0 as u32;
-                if LAST_MOUSE.swap(pos as isize, Relaxed) != pos as isize
-                    && mode_kind(hwnd) == ModeKind::Search
-                {
-                    let (x, y) = client_dips(hwnd, lparam);
-                    if let Some(app) = app_mut(hwnd)
-                        && app.arg_focus().is_none()
-                        && let Some(row) = app.row_at(x, y)
-                        && app.select(row)
-                    {
-                        repaint(hwnd);
-                    }
+                let (x, y) = client_dips(hwnd, lparam);
+                if app_mut(hwnd).is_some_and(|a| a.pointer_moved(x, y)) {
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
-            // Scrollbar: press to grab the thumb (or jump it to the pointer),
-            // then drag. Capture the mouse so the drag survives leaving the
+            // Capture the mouse so that a scrollbar drag survives leaving the
             // window; WM_LBUTTONUP / WM_CAPTURECHANGED end it.
             WM_LBUTTONDOWN => {
-                if mode_kind(hwnd) == ModeKind::Search {
-                    let (x, y) = client_dips(hwnd, lparam);
-                    if let Some(app) = app_mut(hwnd)
-                        && app.in_scrollbar(x, y)
-                    {
-                        let moved = app.scrollbar_press(y);
-                        SetCapture(hwnd);
-                        if moved {
-                            repaint(hwnd);
-                        }
-                    }
+                let (x, y) = client_dips(hwnd, lparam);
+                if app_mut(hwnd).is_some_and(|a| a.pointer_pressed(x, y)) {
+                    SetCapture(hwnd);
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
@@ -860,38 +788,13 @@ unsafe extern "system" fn wndproc(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let (x, y) = client_dips(hwnd, lparam);
+                let outcome = app_mut(hwnd).map(|a| a.pointer_released(x, y, key_down(VK_SHIFT)));
                 // Same care as hide(): no App borrow across ReleaseCapture,
                 // whose WM_CAPTURECHANGED re-enters app_mut.
-                if app_mut(hwnd).is_some_and(|a| a.scrollbar_release()) {
-                    let _ = ReleaseCapture();
-                    return LRESULT(0);
-                }
-                if mode_kind(hwnd) == ModeKind::Search {
-                    let (x, y) = client_dips(hwnd, lparam);
-                    if y < render::INPUT_H {
-                        // A click in the input places the caret, in the
-                        // query or an argument field; with Shift it extends
-                        // the selection, as in any edit control.
-                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                        if let Some(app) = app_mut(hwnd)
-                            && let Some(hit) = app.renderer.as_ref().and_then(|r| {
-                                r.hit_test_input(&app.query, app.arg_fields(), app.arg_focus(), x)
-                            })
-                        {
-                            app.place_caret(hit, shift);
-                            nudge_caret(hwnd);
-                            repaint(hwnd);
-                        }
-                        return LRESULT(0);
-                    }
-                    let hit = app_mut(hwnd).and_then(|a| {
-                        let row = a.row_at(x, y)?;
-                        a.select(row);
-                        Some(a.activate_selected())
-                    });
-                    if let Some(outcome) = hit {
-                        settle(hwnd, outcome);
-                    }
+                let _ = ReleaseCapture();
+                if let Some(outcome) = outcome {
+                    settle(hwnd, outcome);
                 }
                 LRESULT(0)
             }
@@ -942,35 +845,25 @@ unsafe fn client_dips(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     }
 }
 
-/// Which mode the app is in, without holding a borrow.
-#[derive(PartialEq, Clone, Copy)]
-enum ModeKind {
-    Search,
-    Actions,
-    TextInput,
-    Form,
-}
-
-unsafe fn mode_kind(hwnd: HWND) -> ModeKind {
-    unsafe {
-        match app_mut(hwnd).map(|a| &a.mode) {
-            Some(Mode::Actions { .. }) => ModeKind::Actions,
-            Some(Mode::TextInput { .. }) => ModeKind::TextInput,
-            Some(Mode::Form { .. }) => ModeKind::Form,
-            _ => ModeKind::Search,
-        }
-    }
-}
-
-/// Apply a mode-level outcome: dismiss, refit and repaint, or run something
-/// only the window can do.
+/// Finish what a key or a click began: dismiss, refit and repaint, or do
+/// something only the window can.
 unsafe fn settle(hwnd: HWND, outcome: UiOutcome) {
     unsafe {
         match outcome {
-            UiOutcome::Hide => hide(hwnd),
-            UiOutcome::Stay => repaint(hwnd),
-            UiOutcome::Shell(cmd) => run_shell_command(hwnd, cmd),
+            UiOutcome::Hide => return hide(hwnd),
+            UiOutcome::Shell(cmd) => return run_shell_command(hwnd, cmd),
+            UiOutcome::Stay => {}
+            UiOutcome::Copy(text) => set_clipboard_text(hwnd, &text),
+            UiOutcome::Paste => {
+                if let Some(text) = clipboard_text(hwnd)
+                    && let Some(app) = app_mut(hwnd)
+                {
+                    app.edit(Edit::Text(&text));
+                }
+            }
         }
+        nudge_caret(hwnd);
+        repaint(hwnd);
     }
 }
 
@@ -1169,193 +1062,38 @@ unsafe fn set_clipboard_text(hwnd: HWND, text: &str) {
     }
 }
 
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { (GetKeyState(key.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// The keys that do something other than type text. The Ctrl chords are
+/// handled here rather than in `on_char` because they arrive there as control
+/// codes, which it correctly ignores.
 unsafe fn on_keydown(hwnd: HWND, key: VIRTUAL_KEY) {
+    let ctrl = key_down(VK_CONTROL);
+    let key = match key {
+        VK_ESCAPE => Key::Escape,
+        VK_RETURN => Key::Enter,
+        VK_TAB => Key::Tab,
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_DELETE => Key::Delete,
+        VK_INSERT => Key::Insert,
+        // AltGr reads as Ctrl+Alt, and types: `@` is AltGr+Q in Germany.
+        VIRTUAL_KEY(letter @ 0x41..=0x5A) if ctrl && !key_down(VK_MENU) => {
+            Key::Ctrl((letter as u8).to_ascii_lowercase() as char)
+        }
+        _ => return,
+    };
     unsafe {
-        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-
-        // Ctrl+Q quits entirely (dev convenience until a tray icon exists).
-        if key == VK_Q && ctrl {
-            let _ = DestroyWindow(hwnd);
-            return;
-        }
-
-        // Clipboard and caret keys, in whichever text field has focus.
-        // Handled here rather than in on_char because the Ctrl chords arrive
-        // as WM_CHAR control codes, which the char handler correctly ignores.
-        if (key == VK_V && ctrl) || (key == VK_INSERT && shift) {
-            if let Some(text) = clipboard_text(hwnd) {
-                apply_edit(hwnd, Edit::Text(&text));
-            }
-            return;
-        }
-        if (key == VK_C && ctrl) || (key == VK_INSERT && ctrl) {
-            if let Some(text) = app_mut(hwnd).and_then(|a| a.selected_text()) {
-                set_clipboard_text(hwnd, &text);
-            }
-            return;
-        }
-        if (key == VK_X && ctrl) || (key == VK_DELETE && shift) {
-            if let Some(text) = app_mut(hwnd).and_then(|a| a.cut()) {
-                set_clipboard_text(hwnd, &text);
-                nudge_caret(hwnd);
-                repaint(hwnd);
-            }
-            return;
-        }
-        let motion = match key {
-            VK_LEFT => Some(Motion::Left),
-            VK_RIGHT => Some(Motion::Right),
-            VK_HOME => Some(Motion::Home),
-            VK_END => Some(Motion::End),
-            _ => None,
-        };
-        if let Some(motion) = motion {
-            apply_edit(
-                hwnd,
-                Edit::Move {
-                    motion,
-                    word: ctrl,
-                    select: shift,
-                },
-            );
-            return;
-        }
-        if key == VK_DELETE {
-            apply_edit(hwnd, Edit::Delete { word: ctrl });
-            return;
-        }
-        if key == VK_A && ctrl {
-            apply_edit(hwnd, Edit::SelectAll);
-            return;
-        }
-
-        match mode_kind(hwnd) {
-            ModeKind::Search => match key {
-                // Out of an argument field first; Esc in the query dismisses.
-                VK_ESCAPE => {
-                    if app_mut(hwnd).is_some_and(|a| a.leave_args()) {
-                        nudge_caret(hwnd);
-                        repaint(hwnd);
-                    } else {
-                        hide(hwnd);
-                    }
-                }
-                // Into the selected row's arguments and between them.
-                VK_TAB => {
-                    if app_mut(hwnd).is_some_and(|a| a.tab(shift)) {
-                        nudge_caret(hwnd);
-                        repaint(hwnd);
-                    }
-                }
-                VK_K if ctrl => {
-                    if app_mut(hwnd).map(|a| a.open_actions()).unwrap_or(false) {
-                        repaint(hwnd);
-                    }
-                }
-                VK_DOWN => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.move_selection(1);
-                    }
-                    repaint(hwnd);
-                }
-                VK_UP => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.move_selection(-1);
-                    }
-                    repaint(hwnd);
-                }
-                VK_RETURN => {
-                    let outcome = app_mut(hwnd)
-                        .map(|a| a.activate_selected())
-                        .unwrap_or(UiOutcome::Stay);
-                    // Still here: perhaps the caret just moved into an
-                    // argument that needs filling in, so show it at once.
-                    if outcome == UiOutcome::Stay {
-                        nudge_caret(hwnd);
-                    }
-                    settle(hwnd, outcome);
-                }
-                _ => {}
-            },
-            ModeKind::Actions => match key {
-                VK_ESCAPE | VK_K if key == VK_ESCAPE || ctrl => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.close_panel();
-                    }
-                    repaint(hwnd);
-                }
-                VK_DOWN => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.panel_move(1);
-                    }
-                    repaint(hwnd);
-                }
-                VK_UP => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.panel_move(-1);
-                    }
-                    repaint(hwnd);
-                }
-                VK_RETURN => {
-                    let outcome = app_mut(hwnd)
-                        .map(|a| a.run_panel_action())
-                        .unwrap_or(UiOutcome::Stay);
-                    settle(hwnd, outcome);
-                }
-                _ => {}
-            },
-            ModeKind::TextInput => match key {
-                VK_ESCAPE => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.close_panel();
-                    }
-                    repaint(hwnd);
-                }
-                VK_RETURN => {
-                    let outcome = app_mut(hwnd)
-                        .map(|a| a.submit_text_input())
-                        .unwrap_or(UiOutcome::Stay);
-                    settle(hwnd, outcome);
-                }
-                _ => {}
-            },
-            ModeKind::Form => match key {
-                VK_ESCAPE => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.close_panel();
-                    }
-                    repaint(hwnd);
-                }
-                // Tab and the arrows both move between fields; Shift+Tab and
-                // Up go back.
-                VK_TAB => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.form_move(if shift { -1 } else { 1 });
-                    }
-                    nudge_caret(hwnd);
-                    repaint(hwnd);
-                }
-                VK_DOWN => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.form_move(1);
-                    }
-                    nudge_caret(hwnd);
-                    repaint(hwnd);
-                }
-                VK_UP => {
-                    if let Some(app) = app_mut(hwnd) {
-                        app.form_move(-1);
-                    }
-                    nudge_caret(hwnd);
-                    repaint(hwnd);
-                }
-                VK_RETURN => {
-                    let outcome = app_mut(hwnd).map(|a| a.submit_form()).unwrap_or(UiOutcome::Stay);
-                    settle(hwnd, outcome);
-                }
-                _ => {}
-            },
+        if let Some(outcome) = app_mut(hwnd).map(|a| a.key(key, ctrl, key_down(VK_SHIFT))) {
+            settle(hwnd, outcome);
         }
     }
 }
@@ -1373,7 +1111,12 @@ unsafe fn on_char(hwnd: HWND, unit: u16) {
         u if u >= 0x20 => Edit::Char(u),
         _ => return,
     };
-    unsafe { apply_edit(hwnd, edit) }
+    unsafe {
+        if let Some(app) = app_mut(hwnd) {
+            app.edit(edit);
+        }
+        settle(hwnd, UiOutcome::Stay);
+    }
 }
 
 unsafe fn toggle(hwnd: HWND) {

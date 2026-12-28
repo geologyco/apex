@@ -1,11 +1,16 @@
 //! Application state: query text, caret, plugins, current results, the
 //! selected row's argument fields, and the UI mode (search / actions panel /
-//! one-line text input).
+//! one-line text input) - and what each key and click does to it. The
+//! windows only say which key or where, so apex behaves alike on every
+//! system.
 
+use crate::config::{same_path, source_dir};
 use crate::editor::{Edit, FormEntry, Motion, TextField};
 use crate::frecency::{self, Frecency};
-use crate::plugin::{Action, ActionResult, Argument, FormField, Plugin, ResultItem, ShellCommand};
-use crate::render::{InputHit, Renderer};
+use crate::plugin::{
+    Action, ActionResult, Argument, FormField, Plugin, ResultItem, ShellCommand, Stock,
+};
+use crate::render::{Frame, InputHit, PanelHit, PanelView, Renderer};
 use std::borrow::Cow;
 
 /// Hard cap on materialised rows. Generous: the default list holds every
@@ -32,6 +37,10 @@ const ACTION_TOGGLE: &str = "__toggle";
 const ACTION_SOURCE_OFF: &str = "__source_off";
 const ACTION_SOURCE_ON: &str = "__source_on";
 
+/// Length of the summon animation. Short enough that typing straight
+/// after the hotkey never feels held up - input is live from frame one.
+const SUMMON_MS: f32 = 110.0;
+
 /// Owner of rows the shell builds itself, which no plugin can activate.
 const SHELL: &str = "__shell";
 
@@ -41,9 +50,8 @@ const SEARCH: &str = "search";
 
 /// Identity of a result across plugins.
 ///
-/// `/` is a safe separator: plugin ids are bare words, and payloads are
-/// Windows paths, AppUserModelIDs, quicklink slugs or command ids - none of
-/// which contain a forward slash.
+/// `/` is a safe separator: plugin ids are bare words, so the first one
+/// always ends the id, whatever the payload holds.
 fn key(plugin: &str, payload: &str) -> String {
     format!("{plugin}/{payload}")
 }
@@ -73,14 +81,14 @@ fn source_name(id: &str) -> Cow<'static, str> {
 /// Whether `path` is a file directly inside `folder`. Exact parent, not a
 /// prefix: source folders are scanned one level deep, so a nested source
 /// (`D:\Tools` and `D:\Tools\Sub`) must keep its own entries under its own
-/// heading. Case-insensitive, as Windows paths are.
+/// heading.
 fn in_folder(path: &str, folder: &str) -> bool {
     let seps: &[char] = &['\\', '/'];
     let folder = folder.trim_end_matches(seps);
     std::path::Path::new(path)
         .parent()
         .and_then(|p| p.to_str())
-        .is_some_and(|parent| parent.trim_end_matches(seps).eq_ignore_ascii_case(folder))
+        .is_some_and(|parent| same_path(parent.trim_end_matches(seps), folder))
 }
 
 /// The last component of a folder path, for its heading.
@@ -138,13 +146,37 @@ struct ArgInput {
     focus: Option<usize>,
 }
 
-/// What the window should do after a mode-level operation.
-#[derive(PartialEq)]
+/// A key that does something other than type text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Key {
+    Escape,
+    Enter,
+    Tab,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
+    Insert,
+    /// A letter pressed with Ctrl, in lower case.
+    Ctrl(char),
+}
+
+/// What the window should do after a key, a click or a mode-level operation.
+#[derive(PartialEq, Debug)]
 pub enum UiOutcome {
     Stay,
     Hide,
     /// Something only the window can do: quit, restart, toggle the tray.
     Shell(ShellCommand),
+    /// Put this on the clipboard.
+    Copy(String),
+    /// Insert the clipboard's text, as an [`Edit::Text`].
+    Paste,
 }
 
 pub struct App {
@@ -189,6 +221,8 @@ pub struct App {
     /// A scrollbar-thumb drag in progress: the pointer's offset from the
     /// thumb's top edge, in DIPs, so the thumb follows without jumping.
     pub scroll_drag: Option<f32>,
+    /// Where the pointer was last seen since the window came up.
+    pointer: Option<(f32, f32)>,
     /// The actions panel to go back to when a form or prompt it opened is
     /// cancelled, so Esc steps back one level instead of closing everything.
     /// `None` when the panel was opened some other way (Enter on a row).
@@ -206,20 +240,14 @@ pub struct App {
 
 impl App {
     pub fn new(plugins: Vec<Box<dyn Plugin>>, config: &crate::config::Config) -> Self {
-        Self {
+        let mut app = Self {
             mode: Mode::Search,
             renderer: None,
             translucent: false,
-            // Off by default: an instant, snappy show reads as faster than
-            // any open animation, however short. Opt in with the config key.
-            animate: config.flag("appearance", "animation", false),
-            forced_dark: match config.string("appearance", "theme") {
-                Some(t) if t.eq_ignore_ascii_case("dark") => Some(true),
-                Some(t) if t.eq_ignore_ascii_case("light") => Some(false),
-                _ => None,
-            },
+            animate: false,
+            forced_dark: None,
             dark: true,
-            tint: config.float("appearance", "opacity"),
+            tint: None,
             summon: None,
             dpi: 96.0,
             query: TextField::default(),
@@ -232,19 +260,38 @@ impl App {
             dimmed: Vec::new(),
             scroll: 0.0,
             scroll_drag: None,
+            pointer: None,
             actions_return: None,
             hidden: config.list_values(HIDDEN).into_iter().collect(),
             listing: Listing::Normal,
             folder_icon: None,
             frecency: Frecency::load(),
-        }
+        };
+        app.read_appearance(config);
+        app
     }
 
-    /// Reload everything from disk - every plugin, and the hidden set, since
-    /// hand-edits to `[hidden]` count as config too - and return to the
-    /// default list. Behind both `Apex: Reload` and the tray's Reload, so a
-    /// config edit made to recover from an over-eager "Turn Off" takes
-    /// effect either way.
+    /// Take in `[appearance]`, but for the backdrop, which is the window's to
+    /// set up. Another theme shows from the next summon on.
+    fn read_appearance(&mut self, config: &crate::config::Config) {
+        // Off by default: an instant, snappy show reads as faster than any
+        // open animation, however short. Opt in with the config key.
+        self.animate = config.flag("appearance", "animation", false);
+        self.forced_dark = match config.string("appearance", "theme") {
+            Some(t) if t.eq_ignore_ascii_case("dark") => Some(true),
+            Some(t) if t.eq_ignore_ascii_case("light") => Some(false),
+            _ => None,
+        };
+        self.tint = config.float("appearance", "opacity");
+        // It keeps the old ones; the next frame makes another.
+        self.renderer = None;
+    }
+
+    /// Reload everything from disk - every plugin, the appearance, and the
+    /// hidden set, since hand-edits to `[hidden]` count as config too - and
+    /// return to the default list. Behind both `Apex: Reload` and the tray's
+    /// Reload, so a config edit made to recover from an over-eager "Turn Off"
+    /// takes effect either way.
     pub fn reload(&mut self) {
         self.mode = Mode::Search;
         // A quicklink's link may have changed, and with it what it asks for.
@@ -252,10 +299,9 @@ impl App {
         for p in &mut self.plugins {
             p.refresh();
         }
-        self.hidden = crate::config::Config::load()
-            .list_values(HIDDEN)
-            .into_iter()
-            .collect();
+        let config = crate::config::Config::load();
+        self.read_appearance(&config);
+        self.hidden = config.list_values(HIDDEN).into_iter().collect();
         self.listing = Listing::Normal;
         // Clear back to the default list: the reload is otherwise invisible,
         // since the query still matches the command row.
@@ -269,6 +315,7 @@ impl App {
     /// its background thread, so a list built then would be empty and would
     /// stay empty until the first hide.
     pub fn refresh_on_show(&mut self) {
+        self.pointer = None;
         if self.query.is_empty() {
             self.refresh_results();
         }
@@ -286,6 +333,243 @@ impl App {
             }
         }
         self.renderer.as_mut()
+    }
+
+    /// Something the list draws from was read anew on another thread: show
+    /// it. Not under an open panel, which belongs to the row it was opened
+    /// on.
+    pub fn list_changed(&mut self) {
+        if matches!(self.mode, Mode::Search) {
+            self.requery();
+        }
+    }
+
+    /// How opaque to draw the window right now: less than fully only while
+    /// the summon animation runs.
+    pub fn opacity(&mut self) -> f32 {
+        let Some(started) = self.summon else {
+            return 1.0;
+        };
+        let t = (started.elapsed().as_millis() as f32 / SUMMON_MS).min(1.0);
+        if t >= 1.0 {
+            self.summon = None;
+        }
+        // Eased, so the motion settles rather than stops.
+        0.6 + 0.4 * (1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+    }
+
+    /// The open panel, as it is drawn and clicked.
+    fn panel(&self) -> Option<PanelView<'_>> {
+        match &self.mode {
+            Mode::Search => None,
+            Mode::Actions { actions, selected } => Some(PanelView::Actions {
+                actions,
+                selected: *selected,
+            }),
+            Mode::TextInput { prompt, buffer, .. } => Some(PanelView::TextInput { prompt, buffer }),
+            Mode::Form {
+                title,
+                fields,
+                focused,
+                ..
+            } => Some(PanelView::Form {
+                title,
+                fields,
+                focused: *focused,
+            }),
+        }
+    }
+
+    /// Everything there is to draw.
+    pub fn frame(&self) -> Frame<'_> {
+        Frame {
+            query: &self.query,
+            args: self.arg_fields(),
+            arg_focus: self.arg_focus(),
+            caret_visible: self.caret_visible,
+            results: &self.results,
+            selected: self.selected,
+            sections: &self.sections,
+            dimmed: &self.dimmed,
+            enter_hint: self.enter_hint(),
+            scroll: self.scroll,
+            panel: self.panel(),
+        }
+    }
+
+    // ---- keys and pointer ----------------------------------------------
+
+    /// Do what `key` does.
+    pub fn key(&mut self, key: Key, ctrl: bool, shift: bool) -> UiOutcome {
+        // Clipboard and caret keys, in whichever text field has focus.
+        let motion = match key {
+            Key::Ctrl('q') => return UiOutcome::Shell(ShellCommand::Quit),
+            Key::Ctrl('v') => return UiOutcome::Paste,
+            Key::Insert if shift => return UiOutcome::Paste,
+            Key::Ctrl('c') | Key::Insert => {
+                let text = self.selected_text().filter(|_| ctrl);
+                return text.map_or(UiOutcome::Stay, UiOutcome::Copy);
+            }
+            Key::Ctrl('x') => return self.cut().map_or(UiOutcome::Stay, UiOutcome::Copy),
+            Key::Delete if shift => return self.cut().map_or(UiOutcome::Stay, UiOutcome::Copy),
+            Key::Delete => {
+                self.edit(Edit::Delete { word: ctrl });
+                return UiOutcome::Stay;
+            }
+            Key::Ctrl('a') => {
+                self.edit(Edit::SelectAll);
+                return UiOutcome::Stay;
+            }
+            Key::Left => Some(Motion::Left),
+            Key::Right => Some(Motion::Right),
+            Key::Home => Some(Motion::Home),
+            Key::End => Some(Motion::End),
+            _ => None,
+        };
+        if let Some(motion) = motion {
+            self.edit(Edit::Move {
+                motion,
+                word: ctrl,
+                select: shift,
+            });
+            return UiOutcome::Stay;
+        }
+
+        let page = crate::render::MAX_VISIBLE_ROWS as i32;
+        match (&self.mode, key) {
+            // Out of an argument field first; Esc in the query dismisses.
+            (Mode::Search, Key::Escape) => {
+                if !self.leave_args() {
+                    return UiOutcome::Hide;
+                }
+            }
+            // Into the selected row's arguments and between them.
+            (Mode::Search, Key::Tab) => {
+                self.tab(shift);
+            }
+            (Mode::Search, Key::Ctrl('k')) => {
+                self.open_actions();
+            }
+            (Mode::Search, Key::Down) => self.move_selection(1),
+            (Mode::Search, Key::Up) => self.move_selection(-1),
+            (Mode::Search, Key::PageDown) => self.move_selection(page),
+            (Mode::Search, Key::PageUp) => self.move_selection(-page),
+            (Mode::Search, Key::Enter) => return self.activate_selected(),
+
+            (Mode::Actions { .. }, Key::Ctrl('k')) => self.close_panel(),
+            (Mode::Actions { .. }, Key::Down) => self.panel_move(1),
+            (Mode::Actions { .. }, Key::Up) => self.panel_move(-1),
+            (Mode::Actions { .. }, Key::Enter) => return self.run_panel_action(),
+
+            (Mode::TextInput { .. }, Key::Enter) => return self.submit_text_input(),
+
+            // Tab and the arrows both move between fields; Shift+Tab and
+            // Up go back.
+            (Mode::Form { .. }, Key::Tab) => self.form_move(if shift { -1 } else { 1 }),
+            (Mode::Form { .. }, Key::Down) => self.form_move(1),
+            (Mode::Form { .. }, Key::Up) => self.form_move(-1),
+            (Mode::Form { .. }, Key::Enter) => return self.submit_form(),
+
+            (_, Key::Escape) => self.close_panel(),
+            _ => {}
+        }
+        UiOutcome::Stay
+    }
+
+    /// The pointer is at a client-space point, in DIPs: hover to highlight,
+    /// or carry on a scrollbar drag. True if that changed anything.
+    ///
+    /// Only once it has actually moved: showing the window under a resting
+    /// pointer reports it too, which would otherwise yank the selection away
+    /// from the top row before the user has touched anything. And not while
+    /// an argument is being typed: the fields belong to the selected row, so
+    /// a nudge of the mouse would take what was typed with it.
+    pub fn pointer_moved(&mut self, x: f32, y: f32) -> bool {
+        let before = self.pointer.replace((x, y));
+        if self.scroll_drag.is_some() {
+            return self.scrollbar_drag(y);
+        }
+        if before.is_none_or(|p| p == (x, y)) {
+            return false;
+        }
+        match (self.panel_hit(x, y), &mut self.mode) {
+            (None, _) if self.args.focus.is_none() => {
+                self.row_at(x, y).is_some_and(|row| self.select(row))
+            }
+            (Some(PanelHit::Row(row)), Mode::Actions { selected, .. }) if *selected != row => {
+                *selected = row;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The button went down. On the scrollbar that grabs the thumb, or jumps
+    /// it to the pointer, and starts a drag; everything else waits for
+    /// [`Self::pointer_released`]. True if a drag started.
+    pub fn pointer_pressed(&mut self, x: f32, y: f32) -> bool {
+        if !matches!(self.mode, Mode::Search) || !self.in_scrollbar(x, y) {
+            return false;
+        }
+        self.scrollbar_press(y);
+        true
+    }
+
+    /// The button came up: open what was clicked, or put the caret there -
+    /// with `shift` extending the selection, as in any edit control.
+    pub fn pointer_released(&mut self, x: f32, y: f32, shift: bool) -> UiOutcome {
+        if self.scrollbar_release() {
+            return UiOutcome::Stay;
+        }
+        let Some(hit) = self.panel_hit(x, y) else {
+            if y < crate::render::INPUT_H {
+                if let Some(hit) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.hit_test_input(&self.query, self.arg_fields(), self.arg_focus(), x))
+                {
+                    self.place_caret(hit, shift);
+                }
+                return UiOutcome::Stay;
+            }
+            let Some(row) = self.row_at(x, y) else {
+                return UiOutcome::Stay;
+            };
+            self.select(row);
+            return self.activate_selected();
+        };
+        let caret = match (&self.renderer, self.panel(), hit) {
+            (Some(r), Some(panel), PanelHit::Row(row)) => r.hit_test_form(&panel, row, x),
+            _ => None,
+        };
+        match (hit, &mut self.mode) {
+            (PanelHit::Row(row), Mode::Actions { selected, .. }) => {
+                *selected = row;
+                return self.run_panel_action();
+            }
+            // Only the actions: a form or a prompt would take what was typed
+            // in it along.
+            (PanelHit::Outside, Mode::Actions { .. }) => self.close_panel(),
+            (
+                PanelHit::Row(row),
+                Mode::Form {
+                    fields, focused, ..
+                },
+            ) => {
+                if let Some(pos) = caret {
+                    fields[row].value.set_caret(pos, shift && *focused == row);
+                    *focused = row;
+                }
+            }
+            _ => {}
+        }
+        UiOutcome::Stay
+    }
+
+    /// What a point is on while a panel is open; `None` when none is.
+    fn panel_hit(&self, x: f32, y: f32) -> Option<PanelHit> {
+        let panel = self.panel()?;
+        Some(crate::render::hit_test_panel(&panel, self.content_height(), x, y))
     }
 
     // ---- text editing --------------------------------------------------
@@ -781,11 +1065,24 @@ impl App {
         self.apply(result)
     }
 
-    /// Re-run the current query, keeping the selection where possible.
+    /// Re-run the current query, staying on the same row while there still
+    /// is one - or at the top, where the best match belongs.
     fn requery(&mut self) {
-        let keep = self.selected;
+        let (at, scroll) = (self.selected, self.scroll);
+        let row = self
+            .results
+            .get(at)
+            .filter(|_| at > 0)
+            .map(|i| (i.plugin, i.payload.clone()));
         self.fill_results();
-        self.selected = keep.min(self.results.len().saturating_sub(1));
+        self.selected = self
+            .results
+            .iter()
+            .position(|i| row.as_ref().is_some_and(|r| r.0 == i.plugin && r.1 == i.payload))
+            .unwrap_or(at)
+            .min(self.results.len().saturating_sub(1));
+        self.scroll = scroll;
+        self.ensure_visible();
         self.sync_args();
     }
 
@@ -1018,10 +1315,7 @@ impl App {
         if self.folder_icon.is_none() {
             self.folder_icon = crate::appindex::load()
                 .and_then(|index| index.folder)
-                .or_else(|| {
-                    crate::icon::stock(windows::Win32::UI::Shell::SIID_FOLDER)
-                        .map(std::sync::Arc::new)
-                });
+                .or_else(|| crate::icon::stock(Stock::Folder).map(std::sync::Arc::new));
         }
         self.folder_icon.clone()
     }
@@ -1033,7 +1327,7 @@ impl App {
         };
         let target = item.payload.clone();
         let mut sources = crate::config::Config::load().list_values(crate::config::SOURCES);
-        sources.retain(|s| !s.eq_ignore_ascii_case(&target));
+        sources.retain(|s| !same_path(s, &target));
         crate::config::set_list_file(crate::config::SOURCES, &sources);
 
         self.mode = Mode::Search;
@@ -1115,7 +1409,7 @@ impl App {
             for item in items {
                 match per_folder
                     .iter_mut()
-                    .find(|(folder, _)| in_folder(&item.payload, folder))
+                    .find(|(folder, _)| in_folder(&item.payload, &source_dir(folder)))
                 {
                     Some((_, v)) => v.push(item),
                     None => apps.push(item),
@@ -1329,7 +1623,9 @@ impl App {
     pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         let list_top = crate::render::INPUT_H + 1.0;
         let (view, _) = self.list_metrics();
-        if y < list_top || y > list_top + view || self.in_scrollbar(x, y) {
+        // A button that went down in here can come up beside the window.
+        let beside = !(0.0..crate::render::WINDOW_WIDTH).contains(&x);
+        if beside || y < list_top || y > list_top + view || self.in_scrollbar(x, y) {
             return None;
         }
         let target = y - list_top + self.scroll;
@@ -1640,6 +1936,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn folder_membership_is_one_level_deep() {
+        assert!(in_folder("/opt/x", "/opt"));
+        assert!(in_folder("/opt/x", "/opt/"));
+        assert!(!in_folder("/opt/sub/y", "/opt"));
+        assert!(!in_folder("/optical/x", "/opt"));
+        assert!(!in_folder("/opt", "/opt"));
+        // Names that differ in case are two folders here.
+        assert!(!in_folder("/OPT/x", "/opt"));
+        assert_eq!(folder_name("/home/me/Tools"), "Tools");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn folder_membership_is_case_insensitive_and_one_level_deep() {
         assert!(in_folder(r"D:\Tools\x.exe", r"D:\Tools"));
         assert!(in_folder(r"d:\tools\x.exe", r"D:\Tools\"));
@@ -2006,5 +2316,129 @@ mod tests {
         // The sources view toggles rows, so nothing there takes arguments.
         a.show_manage();
         assert!(!a.tab(false));
+    }
+
+    #[test]
+    fn esc_goes_back_one_step_at_a_time() {
+        let (mut a, _) = argy();
+        type_text(&mut a, "gify");
+        a.key(Key::Tab, false, false);
+        a.key(Key::Ctrl('k'), true, false);
+        assert!(matches!(a.mode, Mode::Actions { .. }));
+        // The panel, then the argument, then the window.
+        assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Stay);
+        assert!(matches!(a.mode, Mode::Search));
+        assert_eq!(a.arg_focus(), Some(0));
+        assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Stay);
+        assert_eq!(a.arg_focus(), None);
+        assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Hide);
+    }
+
+    #[test]
+    fn clipboard_keys_work_on_what_is_selected() {
+        let (mut a, _) = argy();
+        type_text(&mut a, "one two");
+        // Nothing is: nothing to copy, and nothing goes.
+        assert_eq!(a.key(Key::Ctrl('c'), true, false), UiOutcome::Stay);
+        assert_eq!(a.key(Key::Ctrl('x'), true, false), UiOutcome::Stay);
+        a.key(Key::Left, true, true);
+        let two = || UiOutcome::Copy("two".to_string());
+        assert_eq!(a.key(Key::Ctrl('c'), true, false), two());
+        assert_eq!(a.key(Key::Insert, true, false), two());
+        assert_eq!(a.key(Key::Insert, false, false), UiOutcome::Stay);
+        assert_eq!(a.query.text(), "one two");
+        assert_eq!(a.key(Key::Delete, false, true), two());
+        assert_eq!(a.query.text(), "one ");
+        assert_eq!(a.key(Key::Ctrl('v'), true, false), UiOutcome::Paste);
+        assert_eq!(a.key(Key::Insert, false, true), UiOutcome::Paste);
+    }
+
+    #[test]
+    fn the_pointer_selects_once_it_moves_and_a_click_runs() {
+        let (mut a, runs) = argy();
+        a.refresh_on_show();
+        let last = crate::render::INPUT_H + crate::render::row_offset(&a.sections, 2) + 9.0;
+        // Coming up under a pointer that rests there says where it is, too.
+        assert!(!a.pointer_moved(100.0, last));
+        assert_eq!(a.selected, 0);
+        assert!(a.pointer_moved(101.0, last));
+        assert_eq!(a.results[a.selected].payload, "plain");
+        // Let go beside the window: called off.
+        assert_eq!(a.pointer_released(-20.0, last, false), UiOutcome::Stay);
+        assert!(ran(&runs).is_empty());
+        assert_eq!(a.pointer_released(101.0, last, false), UiOutcome::Hide);
+        assert_eq!(ran(&runs).len(), 1);
+    }
+
+    #[test]
+    fn under_an_open_panel_the_list_is_out_of_reach() {
+        let (mut a, runs) = argy();
+        a.refresh_on_show();
+        a.key(Key::Ctrl('k'), true, false);
+        let x = crate::render::WINDOW_WIDTH - 60.0;
+        let second = (0..a.content_height() as i32)
+            .map(|y| y as f32)
+            .find(|y| matches!(a.panel_hit(x, *y), Some(PanelHit::Row(1))))
+            .unwrap();
+        a.pointer_moved(x, second);
+        assert!(a.pointer_moved(x, second + 1.0));
+        assert!(matches!(a.mode, Mode::Actions { selected: 1, .. }));
+        // Beside the panel, on a row of the list: closes it, runs nothing.
+        let y = crate::render::INPUT_H + crate::render::ROW_H * 2.0;
+        assert!(!a.pointer_moved(60.0, y));
+        assert_eq!(a.pointer_released(60.0, y, false), UiOutcome::Stay);
+        assert!(matches!(a.mode, Mode::Search));
+        assert_eq!(a.selected, 0);
+        assert!(ran(&runs).is_empty());
+    }
+
+    /// Rows that change while apex is up, as the applications do when a new
+    /// index comes in.
+    struct Live(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+
+    impl Plugin for Live {
+        fn id(&self) -> &'static str {
+            "live"
+        }
+        fn query(&mut self, _q: &str, out: &mut Vec<ResultItem>) {
+            out.extend(self.0.borrow().iter().map(|name| ResultItem {
+                payload: name.to_string(),
+                ..row("live")
+            }));
+        }
+        fn browse(&mut self, _limit: usize, out: &mut Vec<ResultItem>) {
+            self.query("", out);
+        }
+        fn activate(&mut self, _item: &ResultItem, _args: &[String]) -> ActionResult {
+            ActionResult::Dismiss
+        }
+    }
+
+    #[test]
+    fn when_the_list_changes_the_selected_row_stays_selected() {
+        let rows = std::rc::Rc::new(std::cell::RefCell::new(vec!["b", "c"]));
+        let mut a = App::new(
+            vec![Box::new(Live(rows.clone())) as Box<dyn Plugin>],
+            &crate::config::Config::from_text(""),
+        );
+        let selected = |a: &App| a.results[a.selected].payload.clone();
+        a.refresh_on_show();
+        // Except at the top, where the best match belongs.
+        rows.borrow_mut().insert(0, "a");
+        a.list_changed();
+        assert_eq!(selected(&a), "a");
+        a.move_selection(2);
+        rows.borrow_mut().insert(0, "new");
+        a.list_changed();
+        assert_eq!(selected(&a), "c");
+        // Gone: the one nearest to where it was.
+        rows.borrow_mut().pop();
+        a.list_changed();
+        assert_eq!(selected(&a), "b");
+        // A panel belongs to its row, so the list waits until it closes.
+        assert!(a.open_actions());
+        rows.borrow_mut().clear();
+        a.list_changed();
+        assert_eq!(selected(&a), "b");
     }
 }

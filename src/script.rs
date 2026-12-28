@@ -21,41 +21,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::PCWSTR;
 
+pub use crate::config::Window;
 use crate::launch::{self, Show};
-
-/// What a script's window does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Window {
-    /// There is none: the script runs in the background.
-    #[default]
-    Hidden,
-    /// A terminal that stays open after the script ends, at a prompt in its
-    /// folder, so its output can be read.
-    Keep,
-    /// A terminal that closes when the script ends.
-    Close,
-}
-
-impl Window {
-    /// A quicklink's `window` setting. Empty is the default.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "hidden" => Some(Self::Hidden),
-            "keep" => Some(Self::Keep),
-            "close" => Some(Self::Close),
-            _ => None,
-        }
-    }
-
-    /// As written to the config: nothing, for the default.
-    pub fn setting(self) -> &'static str {
-        match self {
-            Self::Hidden => "",
-            Self::Keep => "keep",
-            Self::Close => "close",
-        }
-    }
-}
 
 /// Which interpreter a script needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -353,18 +320,6 @@ mod tests {
         assert!(!is_script(r"C:\x\app.exe"));
         assert!(!is_script(r"C:\x.ps1\folder"));
         assert!(!is_script(r"C:\x\notes"));
-    }
-
-    #[test]
-    fn the_window_setting_reads_three_ways_and_defaults_to_hidden() {
-        assert_eq!(Window::parse(""), Some(Window::Hidden));
-        assert_eq!(Window::parse(" Hidden "), Some(Window::Hidden));
-        assert_eq!(Window::parse("KEEP"), Some(Window::Keep));
-        assert_eq!(Window::parse("close"), Some(Window::Close));
-        assert_eq!(Window::parse("kep"), None);
-        // The default is never written to the config.
-        assert_eq!(Window::Hidden.setting(), "");
-        assert_eq!(Window::parse(Window::Keep.setting()), Some(Window::Keep));
     }
 
     #[test]

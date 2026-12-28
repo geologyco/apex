@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGSI_ICON, SHGSI_LARGEICON,
-    SHGetStockIconInfo, SHSTOCKICONID, SHSTOCKICONINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHGetStockIconInfo, SHSTOCKICONINFO, SIID_APPLICATION, SIID_FOLDER, SIID_INTERNET,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -21,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR};
 
-use crate::plugin::Icon;
+use crate::plugin::{Icon, Stock};
 
 /// Extraction size in physical pixels. Icons draw at 26 DIPs, so 48px stays
 /// crisp up to roughly 185% scaling.
@@ -57,7 +58,12 @@ pub fn from_path(path: &str) -> Option<Icon> {
 }
 
 /// One of the shell's built-in icons, e.g. the generic application or globe.
-pub fn stock(id: SHSTOCKICONID) -> Option<Icon> {
+pub fn stock(which: Stock) -> Option<Icon> {
+    let id = match which {
+        Stock::Application | Stock::Script => SIID_APPLICATION,
+        Stock::Folder => SIID_FOLDER,
+        Stock::Internet => SIID_INTERNET,
+    };
     unsafe {
         let mut info = SHSTOCKICONINFO {
             cbSize: size_of::<SHSTOCKICONINFO>() as u32,

@@ -1,21 +1,19 @@
-//! Search plugin: fuzzy application search over the shell AppsFolder.
+//! Search plugin: fuzzy application search.
 //!
-//! AppsFolder is the same list the Start menu shows: classic desktop apps
-//! (Start Menu shortcuts) and packaged/UWP apps (Notepad, Settings, Store
-//! apps). The list itself comes from [`crate::appindex`]: a helper process
-//! builds it and writes it to disk, and this plugin only ever reads the
-//! file, so the shell's enumeration and imaging libraries never load into
-//! the launcher. Loading and refreshing happen on a background thread;
-//! results are swapped in on the first query that finds them ready.
+//! On Windows the list is the shell's AppsFolder, the same one the Start
+//! menu shows: classic desktop apps (Start Menu shortcuts) and packaged/UWP
+//! apps (Notepad, Settings, Store apps). On Linux it is the `.desktop`
+//! entries. It comes from [`crate::appindex`]: a helper process builds it and
+//! writes it to disk, and this plugin only ever reads the file, so the
+//! enumeration and imaging libraries never load into the launcher. Loading
+//! and refreshing happen on a background thread; results are swapped in on
+//! the first query that finds them ready.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::w;
-
 use crate::appindex::{self, AppIndex};
+use crate::apps;
 use crate::fuzzy;
 use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem};
 use crate::script::{self, Window};
@@ -26,13 +24,13 @@ pub const ID: &str = "search";
 const ALIAS_BOOST: i32 = 2000;
 
 struct AppEntry {
-    /// Display name as shown in the Start menu.
+    /// Display name.
     name: String,
     /// Case-folded chars aligned with `bonus`.
     name_folded: Vec<char>,
     /// Precomputed word-start bonuses.
     bonus: Vec<i32>,
-    /// AppsFolder parsing name; launched as `shell:AppsFolder\<id>`.
+    /// What [`crate::apps`] launches it by.
     app_id: String,
     icon: Option<Arc<Icon>>,
 }
@@ -77,6 +75,7 @@ fn spawn_index(use_cached: bool) -> Receiver<Vec<AppEntry>> {
         let mut delivered = false;
         if use_cached && let Some(index) = appindex::load() {
             delivered = tx.send(entries_of(index)).is_ok();
+            crate::window::list_changed();
         }
         let fresh = if appindex::run_helper() {
             appindex::load()
@@ -93,6 +92,7 @@ fn spawn_index(use_cached: bool) -> Receiver<Vec<AppEntry>> {
             );
             // Ignored if the receiver is gone: a later reload supersedes this.
             let _ = tx.send(entries_of(index));
+            crate::window::list_changed();
         } else if !delivered {
             crate::dlog!("search: no index available");
         }
@@ -215,10 +215,7 @@ impl Plugin for Search {
                 label: "Run in Terminal".to_string(),
             });
         }
-        // Not for packaged (Store) apps: they run in their container and
-        // cannot be elevated, so offering an action that silently does
-        // nothing would be worse than not offering it.
-        if !is_packaged(&item.payload) {
+        if script || apps::can_elevate(&item.payload) {
             actions.push(Action {
                 id: "run_as_admin",
                 label: "Run as Administrator".to_string(),
@@ -226,7 +223,7 @@ impl Plugin for Search {
         }
         actions.push(Action {
             id: "reveal",
-            label: "Open in Explorer".to_string(),
+            label: crate::launch::REVEAL_LABEL.to_string(),
         });
         if let Some(alias) = self.alias_of(&item.payload) {
             actions.push(Action {
@@ -255,7 +252,7 @@ impl Plugin for Search {
                 let started = if is_script_file(&item.payload) {
                     script::run(&item.payload, &[], Window::default(), true)
                 } else {
-                    crate::launch::open_as_admin(&target(&item.payload))
+                    apps::launch_as_admin(&item.payload)
                 };
                 if started {
                     ActionResult::Close
@@ -266,7 +263,7 @@ impl Plugin for Search {
                 }
             }
             "reveal" => {
-                reveal(&item.payload);
+                apps::reveal(&item.payload);
                 // Dismiss, not Close: looking at where an app lives is not
                 // launching it, and shouldn't inflate its ranking.
                 ActionResult::Dismiss
@@ -311,99 +308,17 @@ fn make_item(e: &AppEntry, alias: Option<&str>, score: i32) -> ResultItem {
     }
 }
 
-/// Whether an entry resolves to a real file, rather than an
-/// AppUserModelID.
-///
-/// Desktop and source-folder entries carry a path; packaged apps carry an
-/// id that names no file. The distinction decides how to launch, where to
-/// reveal, and whether elevating is even possible.
-fn is_file_entry(app_id: &str) -> bool {
-    std::path::Path::new(app_id).is_file()
-}
-
-/// Whether an entry is a packaged (Store) app: its AppUserModelID is
-/// `PackageFamilyName!ApplicationId`, and the `!` never appears in a desktop
-/// app's id or in a path.
-fn is_packaged(app_id: &str) -> bool {
-    app_id.contains('!')
-}
-
-/// What the shell is asked to open for an entry: the file itself for a
-/// source-folder entry, otherwise the app by its AppsFolder parsing name.
-fn target(app_id: &str) -> String {
-    if is_file_entry(app_id) {
-        app_id.to_string()
-    } else {
-        format!("shell:AppsFolder\\{app_id}")
-    }
-}
-
-/// Show in Explorer where an entry came from.
-///
-/// Desktop apps carry a real filesystem path as their AppsFolder parsing
-/// name, so the file gets selected in its folder. Packaged apps only have an
-/// AppUserModelID and no file to point at, so fall back to the shell's
-/// Applications folder - the very list apex indexes.
-fn reveal(app_id: &str) -> bool {
-    if is_file_entry(app_id) {
-        return crate::launch::reveal(app_id);
-    }
-    unsafe {
-        let inst = ShellExecuteW(
-            None,
-            w!("open"),
-            w!("shell:AppsFolder"),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-        let ok = inst.0 as isize > 32;
-        if !ok {
-            crate::dlog!("search: failed to reveal {app_id}");
-        }
-        ok
-    }
-}
-
 /// Whether an entry is a script in a source folder, which runs with its
 /// interpreter rather than whatever opens its file type.
 fn is_script_file(app_id: &str) -> bool {
-    script::is_script(app_id) && is_file_entry(app_id)
+    script::is_script(app_id) && std::path::Path::new(app_id).is_file()
 }
 
-/// Launch an entry. Returns true on success.
-///
-/// Source-folder entries carry a real path and are run directly - a script
-/// by its interpreter, with no window; AppsFolder ids are not paths and have
-/// to go through the `shell:AppsFolder` verb. Goes through [`crate::launch`],
-/// which has Explorer start it so it runs unelevated even though apex is
-/// elevated.
+/// Launch an entry: a script by its interpreter, with no window, anything
+/// else as the system starts it. Returns true on success.
 fn launch(app_id: &str) -> bool {
     if is_script_file(app_id) {
         return script::run(app_id, &[], Window::default(), false);
     }
-    crate::launch::open(&target(app_id), None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packaged_apps_are_told_apart_by_their_id() {
-        assert!(is_packaged("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"));
-        assert!(!is_packaged("Microsoft.AutoGenerated.{8B52E8B4-5A5A-4E1B-9D7C-8A3D3E6C1F9A}"));
-        assert!(!is_packaged("Microsoft.VisualStudioCode"));
-        assert!(!is_packaged(r"D:\Tools\x.exe"));
-    }
-
-    #[test]
-    fn launch_target_is_the_file_or_the_apps_folder_item() {
-        // No such file: opened by its AppsFolder parsing name.
-        assert_eq!(
-            target("Microsoft.VisualStudioCode"),
-            r"shell:AppsFolder\Microsoft.VisualStudioCode"
-        );
-        assert_eq!(target(r"Q:\no\such\file.exe"), r"shell:AppsFolder\Q:\no\such\file.exe");
-    }
+    apps::launch(app_id)
 }

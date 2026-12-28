@@ -4,11 +4,13 @@
 
 # Apex
 
-Ultra-fast, ultra-lightweight launcher for Windows. Raycast, but native.
+Ultra-fast, ultra-lightweight launcher for Windows and Linux. Raycast, but
+native.
 
-- Pure Win32 + Direct2D. No Electron, no webview, no runtime.
+- Win32 + Direct2D on Windows; Wayland, Cairo and Pango on Linux. No Electron,
+  no webview, no runtime.
 - Single small binary. Minimal RAM. Instant startup.
-- One dependency: the `windows` crate.
+- Few dependencies: the `windows` crate, or on Linux the ones for Wayland.
 
 ## Status
 
@@ -17,6 +19,12 @@ over admin windows), fuzzy app search with icons (desktop + Store apps),
 frecency ranking, quicklinks, apex commands, a tray icon, aliases, an actions
 panel, and a live acrylic backdrop. See [ROADMAP.md](ROADMAP.md) for
 what's shipped and what's next.
+
+Linux support is newer: it is on `main`, in no release yet. The rest of this
+page is written for Windows; [Linux](#linux) has what is different there.
+
+A version written in [Blood](https://github.com/anomalyco/blood), for both
+systems, is kept on the `blood` branch.
 
 ## Install
 
@@ -367,6 +375,63 @@ works everywhere.
   Store apps, which cannot be elevated.
 - To stop apex running elevated, uninstall this build and the task:
   `schtasks /delete /tn "Apex Elevated Logon" /f`.
+
+## Linux
+
+Apex needs a Wayland compositor with `wlr-layer-shell`. It is tested on
+Hyprland and Sway; KDE Plasma 6, niri and labwc have it too. GNOME does not.
+
+Building takes a C compiler and the headers of cairo, pango and xkbcommon.
+SVG icons need librsvg, which most desktops have:
+
+```sh
+sudo pacman -S --needed base-devel cairo pango libxkbcommon librsvg     # Arch
+sudo apt install build-essential libcairo2-dev libpango1.0-dev libxkbcommon-dev librsvg2-2
+sudo dnf install gcc cairo-devel pango-devel libxkbcommon-devel librsvg2
+
+cargo build --release
+install -Dm755 target/release/apex ~/.local/bin/apex
+```
+
+`apex daemon` starts it out of sight. `apex` shows or hides it, and starts it
+if it is not running. Wayland gives programs no global hotkeys, so the
+compositor's own config binds a key to `apex`, and asks for the blur. In
+Hyprland's `hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/apex daemon") end)
+hl.bind("ALT + Space", hl.dsp.exec_cmd("~/.local/bin/apex"))
+hl.layer_rule({ match = { namespace = "^apex$" }, blur = true, ignore_alpha = 0.1, no_anim = true })
+```
+
+In Sway, which has no blur (set `backdrop = "none"`, or a higher `opacity`):
+
+```
+exec ~/.local/bin/apex daemon
+bindsym Mod1+space exec ~/.local/bin/apex
+```
+
+After an upgrade, `Apex: Restart` runs the new one.
+
+What is different from Windows:
+
+| | |
+|---|---|
+| Config | `~/.config/apex/config.toml`; no `[hotkey]`, `start_menu` or `tray_icon` |
+| History and index | `~/.local/state/apex` |
+| Applications | the `.desktop` files, with the icons of the desktop's theme |
+| Aliases | point at a `.desktop` file (`c = 'google-chrome.desktop'`), so they travel between machines |
+| `start_on_startup` | off by default; writes `~/.config/autostart/apex.desktop`, which desktops go by but Hyprland and Sway do not |
+| `theme = "system"` | follows the desktop's `color-scheme` setting |
+| Source folders | list scripts, and any file that is executable |
+| Scripts | `.sh` with bash, `.py` and `.pyw` with python3, `.ps1` with pwsh; the default folder is `~/dotfiles/linux/scripts/apex` |
+| `window = 'keep'` or `'close'` | runs a script in `$TERMINAL`, or the first terminal found |
+| Run as Administrator | for scripts, through `pkexec` |
+| `open_with` | a program, or the name of an app: `'Google Chrome'` |
+
+Two limits: input methods, as for Chinese or Japanese, do not work yet, and in
+Sway up to 1.12 a click elsewhere does not close the window; `Esc` or the
+hotkey does.
 
 ## Known limitations
 

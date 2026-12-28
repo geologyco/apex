@@ -25,12 +25,10 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use windows::Win32::UI::Shell::SIID_APPLICATION;
-
-use crate::config;
+use crate::config::{self, same_path};
 use crate::fuzzy;
 use crate::icon;
-use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem};
+use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem, Stock};
 use crate::script::{self, Window};
 
 pub const ID: &str = "scripts";
@@ -74,7 +72,7 @@ impl Scripts {
         Self {
             entries: Vec::new(),
             pending: Some(spawn_scan(folders)),
-            icon: icon::stock(SIID_APPLICATION).map(Arc::new),
+            icon: icon::stock(Stock::Script).map(Arc::new),
             aliases,
         }
     }
@@ -97,7 +95,7 @@ impl Scripts {
     fn find(&self, path: &str) -> Option<&Entry> {
         self.entries
             .iter()
-            .find(|e| e.path.eq_ignore_ascii_case(path))
+            .find(|e| same_path(&e.path, path))
     }
 
     fn item(&self, e: &Entry, alias: Option<&str>, score: i32) -> ResultItem {
@@ -185,7 +183,7 @@ impl Plugin for Scripts {
             // A script runs unseen; this runs it once where it can be watched.
             action("run_terminal", "Run in Terminal"),
             action("run_as_admin", "Run as Administrator"),
-            action("reveal", "Open in Explorer"),
+            action("reveal", crate::launch::REVEAL_LABEL),
         ];
         if let Some(alias) = self.aliases.of(&item.payload) {
             actions.push(Action {
@@ -248,6 +246,7 @@ fn spawn_scan(folders: Vec<String>) -> Receiver<Vec<Entry>> {
     std::thread::spawn(move || {
         // Ignored if the receiver is gone: a later reload supersedes this.
         let _ = tx.send(scan(&folders));
+        crate::window::list_changed();
     });
     rx
 }
@@ -275,7 +274,7 @@ fn scan(folders: &[String]) -> Vec<Entry> {
                 continue;
             }
             // The same folder listed twice, written two ways.
-            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(full)) {
+            if entries.iter().any(|e| same_path(&e.path, full)) {
                 continue;
             }
             entries.push(Entry::new(full.to_string(), name.to_string()));
@@ -307,7 +306,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             for file in files {
                 let path = dir.join(file);
-                if file.ends_with('\\') {
+                if file.ends_with('/') {
                     std::fs::create_dir_all(&path).unwrap();
                 } else {
                     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -352,12 +351,12 @@ mod tests {
             &[
                 "flush-dns.ps1",
                 "Backup.sh",
-                "build.cmd",
-                "tool.py",
+                "build.py",
+                "tool.pyw",
                 "notes.txt",
                 "app.exe",
-                r"helpers\lib.ps1",
-                r"not-a-script.ps1\",
+                "helpers/lib.ps1",
+                "not-a-script.ps1/",
             ],
         );
         let entries = scan(&[f.dir()]);
@@ -368,7 +367,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_not_here_is_skipped_and_one_listed_twice_counts_once() {
-        let f = Fixture::new("skipped", &["a.ps1", "b.bat"]);
+        let f = Fixture::new("skipped", &["a.ps1", "b.py"]);
         let entries = scan(&[
             r"Q:\no\such\folder".to_string(),
             r"~\apex-surely-no-such-folder".to_string(),
@@ -420,8 +419,9 @@ mod tests {
         assert!(out[0].score >= ALIAS_BOOST);
         assert_eq!(out[0].badge.as_deref(), Some("fd"));
 
-        // Paths compare as Windows compares them.
-        assert!(p.item_for(r"c:\S\FLUSH-DNS.PS1").is_some());
+        // Paths compare as the system compares them.
+        let other_case = p.item_for(r"c:\S\FLUSH-DNS.PS1");
+        assert_eq!(other_case.is_some(), cfg!(windows));
         assert!(p.item_for(r"C:\s\gone.ps1").is_none());
     }
 
