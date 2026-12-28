@@ -457,9 +457,9 @@ impl Renderer {
             palette: if dark { &DARK } else { &LIGHT },
             translucent,
             // Windows puts a material of the theme's own colour behind the
-            // blur. A Linux compositor only blurs, and a dark desktop would
-            // make a light window gray, so there the tint covers it twice.
-            tint: if cfg!(windows) || dark { 1.0 - clear } else { 1.0 - clear * clear },
+            // blur. A Linux compositor only blurs, and a white page would
+            // make a dark window gray, so there the tint covers it twice.
+            tint: if cfg!(windows) { 1.0 - clear } else { 1.0 - clear * clear },
         })
     }
 
