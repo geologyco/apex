@@ -21,7 +21,8 @@ pub fn installed(program: &str) -> bool {
 
 /// The folder a file is in.
 pub fn folder(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| if dir.is_empty() { "/" } else { dir })
+    path.rsplit_once('/')
+        .map_or("", |(dir, _)| if dir.is_empty() { "/" } else { dir })
 }
 
 /// Start a program with its arguments in `dir`, or in the home folder when

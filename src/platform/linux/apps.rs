@@ -32,7 +32,12 @@ pub fn data_dirs() -> Vec<PathBuf> {
 /// Every `.desktop` file, by id. An id found in an earlier folder wins, even
 /// when all its file does is hide the app.
 fn files() -> Vec<(String, PathBuf)> {
-    fn scan(dir: &Path, prefix: &str, seen: &mut HashSet<String>, out: &mut Vec<(String, PathBuf)>) {
+    fn scan(
+        dir: &Path,
+        prefix: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(String, PathBuf)>,
+    ) {
         for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = file.path();
             let id = format!("{prefix}{}", file.file_name().to_string_lossy());
@@ -86,7 +91,10 @@ fn unescape(value: &str) -> String {
 /// `$XDG_CURRENT_DESKTOP` has it.
 fn is_shown(entry: &Entry, desktop: &str) -> bool {
     let get = |key: &str| entry.get(key).map(String::as_str).filter(|v| !v.is_empty());
-    let here = |list: &str| list.split(';').any(|d| !d.is_empty() && desktop.split(':').any(|c| c == d));
+    let here = |list: &str| {
+        list.split(';')
+            .any(|d| !d.is_empty() && desktop.split(':').any(|c| c == d))
+    };
     get("Type").is_none_or(|t| t == "Application")
         && get("NoDisplay") != Some("true")
         && get("Hidden") != Some("true")
@@ -176,7 +184,10 @@ pub fn is_launchable(path: &Path) -> bool {
     let hidden = path
         .file_name()
         .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
-    !hidden && path.to_str().is_some_and(|p| crate::script::is_script(p) || launch::installed(p))
+    !hidden
+        && path
+            .to_str()
+            .is_some_and(|p| crate::script::is_script(p) || launch::installed(p))
 }
 
 /// Start an entry. Returns true on success.
@@ -231,16 +242,28 @@ mod tests {
     fn exec_lines_split_like_the_specification_says() {
         let argv = |exec| exec_argv(exec, "My App");
         assert_eq!(argv("firefox %u"), ["firefox"]);
-        assert_eq!(argv("app --name=%c --at 100%% %F"), ["app", "--name=My App", "--at", "100%"]);
-        assert_eq!(argv(r#""/opt/My App/run" --flag "" x"#), ["/opt/My App/run", "--flag", "", "x"]);
-        assert_eq!(argv(r#"sh -c "echo \"\$HOME\" \\ \`""#), ["sh", "-c", r#"echo "$HOME" \ `"#]);
+        assert_eq!(
+            argv("app --name=%c --at 100%% %F"),
+            ["app", "--name=My App", "--at", "100%"]
+        );
+        assert_eq!(
+            argv(r#""/opt/My App/run" --flag "" x"#),
+            ["/opt/My App/run", "--flag", "", "x"]
+        );
+        assert_eq!(
+            argv(r#"sh -c "echo \"\$HOME\" \\ \`""#),
+            ["sh", "-c", r#"echo "$HOME" \ `"#]
+        );
         assert!(argv("").is_empty());
     }
 
     #[test]
     fn entries_that_menus_hide_are_not_listed() {
         let shown = |extra: &str, desktop: &str| {
-            is_shown(&parse(&format!("[Desktop Entry]\nName=X\nExec=x\n{extra}")), desktop)
+            is_shown(
+                &parse(&format!("[Desktop Entry]\nName=X\nExec=x\n{extra}")),
+                desktop,
+            )
         };
         assert!(shown("Type=Application\n", ""));
         assert!(!shown("Type=Link\n", ""));

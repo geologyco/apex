@@ -16,8 +16,9 @@ pub fn ensure(config: &Config) {
     let old = std::fs::read_to_string(&path).ok();
     if config.start_on_startup() {
         let Ok(exe) = own_path() else { return };
-        let new =
-            format!("{MARK}\n[Desktop Entry]\nType=Application\nName=Apex\nExec=\"{exe}\" daemon\n");
+        let new = format!(
+            "{MARK}\n[Desktop Entry]\nType=Application\nName=Apex\nExec=\"{exe}\" daemon\n"
+        );
         if old.is_none_or(|old| old != new)
             && let Err(e) = config::write_file(&path, new.as_bytes())
         {

@@ -6,8 +6,18 @@
 //! beyond the parsed map. A missing file is created with commented defaults
 //! so the options are discoverable.
 
+mod edit;
+mod hotkey;
+mod paths;
+
+pub use edit::*;
+pub use paths::*;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use crate::platform::{DEFAULT_CONFIG, DEFAULT_SCRIPT_FOLDERS};
+use hotkey::hotkey_from;
 
 /// Config section listing extra folders to index.
 pub const SOURCES: &str = "sources";
@@ -15,117 +25,9 @@ pub const SOURCES: &str = "sources";
 /// Config section listing folders of scripts, each script a command.
 pub const SCRIPTS: &str = "scripts";
 
-/// The script folders when the file has no `[scripts]` section: the folder
-/// dotfiles keeps apex's scripts in, so every machine sharing that repo gets
-/// them without a line of config.
-#[cfg(windows)]
-pub const DEFAULT_SCRIPT_FOLDERS: [&str; 1] = [r"~\dotfiles\windows\scripts\apex"];
-#[cfg(not(windows))]
-pub const DEFAULT_SCRIPT_FOLDERS: [&str; 1] = ["~/dotfiles/linux/scripts/apex"];
-
 // MOD_CONTROL / VK_ESCAPE as plain integers to keep this module POD.
 pub const DEFAULT_HOTKEY_MODS: u32 = 0x0002;
 pub const DEFAULT_HOTKEY_VK: u32 = 0x1B;
-
-#[cfg(not(windows))]
-const DEFAULT_FILE: &str = include_str!("linux/config.toml");
-#[cfg(windows)]
-const DEFAULT_FILE: &str = r#"# Apex configuration
-# Changes take effect on restart.
-
-[general]
-# Create/refresh a Start menu entry for apex on launch.
-start_menu = true
-# Start apex at sign-in. Apex runs elevated (so the hotkey works over admin
-# windows like Task Manager), so this uses a scheduled logon task with
-# highest privileges - it starts apex elevated with no UAC prompt at sign-in.
-start_on_startup = true
-# Show a tray icon (right-click for Open / Reload / Config / Quit).
-tray_icon = true
-
-[appearance]
-# "acrylic" asks the compositor to blur whatever is behind the window, live
-# ("Transparency effects" off falls back to a plain tint, no blur).
-# "none" paints the window solid.
-backdrop = "acrylic"
-# "system" follows Windows' light/dark setting for apps; "dark" or "light"
-# pins one.
-theme = "system"
-# Tint strength over the acrylic blur, 0.0 (clear) to 1.0 (solid). Lower
-# shows more of the blurred desktop; higher is more opaque. Ignored when
-# backdrop = "none".
-opacity = 0.5
-# Fade the window in when summoned. Off by default - an instant show feels
-# snappier. Set true to enable it.
-animation = false
-
-[hotkey]
-# Modifiers joined with '+': ctrl, alt, shift, win. Use "none" for bare keys.
-modifiers = "ctrl"
-# Key: a-z, 0-9, f1-f24, space, escape, tab, grave, enter
-key = "escape"
-
-[plugins]
-# Set to false to disable a plugin entirely; a disabled plugin is never
-# constructed and uses zero memory.
-search = true
-quicklinks = true
-# Every script in the [scripts] folders, runnable by name.
-scripts = true
-# Apex's own commands, e.g. "Reload Apex" - which re-reads this file and
-# rescans installed applications without a restart.
-commands = true
-
-# Quicklinks open a link, folder or program by name. Create and edit them
-# from inside apex with Ctrl+K, or write them here by hand:
-#
-#   [quicklinks.github]
-#   name = 'Search GitHub'
-#   link = 'https://github.com/search?q={argument name="query"}'
-#   open_with = 'chrome'        # optional; defaults to the system handler
-#
-# An {argument} in the link is filled in right in the search bar: select
-# the quicklink and press Tab, or type its alias and a space. Raycast's
-# syntax works - name="...", default="..." for an optional one, | raw to
-# skip percent-encoding, up to three per link - and so does a bare {query}.
-#
-# A link to a script - .ps1, .bat, .cmd, .sh or .py - runs it, from its own
-# folder and with no window, passing whatever follows its path as arguments.
-# A path may start with ~ and use %NAME% environment variables:
-#
-#   [quicklinks.flush-dns]
-#   name = 'Flush DNS'
-#   link = '~\scripts\flush-dns.ps1'
-#   window = 'keep'     # optional: 'hidden' (default), 'keep' or 'close'
-#
-# Prefer 'single quotes' - they keep Windows paths like C:\tools\x.exe
-# literal, with no escaping, and the double quotes above as they are.
-
-# Extra folders to index, alongside the Start menu. Scanned one level deep
-# for programs, shortcuts and scripts - handy for portable apps. Add one
-# with "Apex: Add Source Folder", or by hand here, then reload.
-#
-#   [sources]
-#   1 = 'D:\PortableApps'
-
-# Folders of scripts - .ps1, .bat, .cmd, .sh, .py - each script a command
-# that runs by name, with no window. Scanned one level deep, so helpers can
-# live in a subfolder; reload to pick up new scripts. A folder a machine
-# does not have is skipped, so one list can serve several machines. With no
-# [scripts] section apex looks in ~\dotfiles\windows\scripts\apex; listing
-# folders here replaces that default, so include it to keep it.
-#
-#   [scripts]
-#   1 = '~\dotfiles\windows\scripts\apex'
-#   2 = 'D:\tools\scripts'
-
-# Entries removed from apex, as plugin/payload. Written by the "Hide from
-# Apex" action; review them with "Apex: Manage Hidden Entries". The keys are
-# just indices - a bare TOML key cannot hold a path or a {GUID}.
-#
-#   [hidden]
-#   1 = 'search/C:\Windows\system32\some-tool.exe'
-"#;
 
 /// What a script's window does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -227,7 +129,8 @@ impl Config {
 
     /// Float from any section, if set and parseable.
     pub fn float(&self, section: &str, key: &str) -> Option<f32> {
-        self.string(section, key).and_then(|v| v.trim().parse().ok())
+        self.string(section, key)
+            .and_then(|v| v.trim().parse().ok())
     }
 
     /// Whether the window should ask the compositor for an acrylic
@@ -307,395 +210,6 @@ impl Config {
     }
 }
 
-// ---- alias write-back -------------------------------------------------
-//
-// The config file is user-owned (often symlinked into dotfiles), so writes
-// are line-surgery on the `[aliases]` section only; everything else,
-// including comments, is preserved byte-for-byte.
-
-/// Insert or replace an alias line. Removes any previous line with the same
-/// alias or the same app id (one alias per app).
-fn upsert_alias_text(text: &str, alias: &str, app_id: &str) -> String {
-    // Targets compare case-insensitively: a hand-written quicklink alias may
-    // carry the section header's original casing, and app ids are Windows
-    // paths / AppUserModelIDs.
-    let mut lines = drop_alias_lines(text, |k, v| k == alias || v.eq_ignore_ascii_case(app_id));
-    let new_line = format!("{alias} = \"{app_id}\"");
-    match alias_section_end(&lines) {
-        Some(idx) => lines.insert(idx, new_line),
-        None => {
-            if !lines.last().is_none_or(|l| l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[aliases]".to_string());
-            lines.push(new_line);
-        }
-    }
-    join_lines(lines)
-}
-
-/// Remove every alias pointing at `app_id`.
-fn remove_alias_text(text: &str, app_id: &str) -> String {
-    join_lines(drop_alias_lines(text, |_, v| v.eq_ignore_ascii_case(app_id)))
-}
-
-/// Lines of `text` minus `[aliases]` entries matching `drop(key, value)`.
-fn drop_alias_lines(text: &str, drop: impl Fn(&str, &str) -> bool) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_aliases = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_aliases = name.trim().eq_ignore_ascii_case("aliases");
-        } else if in_aliases {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if drop(&k.trim().to_lowercase(), unquote(v.trim())) {
-                    continue;
-                }
-            }
-        }
-        out.push(line.to_string());
-    }
-    out
-}
-
-/// Index just past the last non-blank line of `[section]`, if present.
-fn section_end(lines: &[String], section: &str) -> Option<usize> {
-    let mut inside = false;
-    let mut end = None;
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(name) = header_name(line) {
-            if inside {
-                break;
-            }
-            inside = name.eq_ignore_ascii_case(section);
-            if inside {
-                end = Some(i + 1);
-            }
-        } else if inside && !line.trim().is_empty() {
-            end = Some(i + 1);
-        }
-    }
-    end
-}
-
-fn alias_section_end(lines: &[String]) -> Option<usize> {
-    section_end(lines, "aliases")
-}
-
-/// Insert or replace a single `key = value` line inside `[section]`.
-///
-/// Line surgery, like the alias and quicklink writers: every other line,
-/// comments included, is preserved byte-for-byte. A trailing comment on the
-/// replaced line is carried over rather than silently dropped.
-fn upsert_key_text(text: &str, section: &str, key: &str, value: &str) -> String {
-    let new_line = format!("{key} = {value}");
-    let mut lines: Vec<String> = Vec::new();
-    let mut inside = false;
-    let mut replaced = false;
-
-    for line in text.lines() {
-        if let Some(name) = header_name(line) {
-            inside = name.eq_ignore_ascii_case(section);
-        } else if inside
-            && !replaced
-            && strip_comment(line)
-                .split_once('=')
-                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-        {
-            let comment = line[strip_comment(line).len()..].trim();
-            lines.push(if comment.is_empty() {
-                new_line.clone()
-            } else {
-                format!("{new_line}  {comment}")
-            });
-            replaced = true;
-            continue;
-        }
-        lines.push(line.to_string());
-    }
-
-    if !replaced {
-        match section_end(&lines, section) {
-            Some(idx) => lines.insert(idx, new_line),
-            None => {
-                if !lines.last().is_none_or(|l| l.trim().is_empty()) {
-                    lines.push(String::new());
-                }
-                lines.push(format!("[{section}]"));
-                lines.push(new_line);
-            }
-        }
-    }
-    join_lines(lines)
-}
-
-/// Persist a `[general]` boolean.
-pub fn set_general_flag_file(key: &str, value: bool) {
-    let v = if value { "true" } else { "false" };
-    edit_config_file(|text| upsert_key_text(text, "general", key, v));
-}
-
-fn join_lines(lines: Vec<String>) -> String {
-    let mut s = lines.join("\n");
-    s.push('\n');
-    s
-}
-
-// ---- whole-section write-back -----------------------------------------
-//
-// Quicklinks are sub-tables rather than single lines, so they are edited a
-// block at a time. Same rule as aliases: everything outside the block,
-// comments included, is preserved byte-for-byte.
-
-/// The section name of a `[header]` line, if this line is one.
-fn header_name(line: &str) -> Option<&str> {
-    line.trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .map(str::trim)
-}
-
-/// Lines of `text` with the whole `[section]` block removed.
-fn drop_section_lines(text: &str, section: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_target = false;
-    for line in text.lines() {
-        if let Some(name) = header_name(line) {
-            in_target = name.eq_ignore_ascii_case(section);
-        }
-        if !in_target {
-            out.push(line.to_string());
-        }
-    }
-    out
-}
-
-fn trim_trailing_blanks(lines: &mut Vec<String>) {
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
-}
-
-/// Replace a `[section]` block, or append it if absent. Appending at the end
-/// is always safe: a table header closes whatever section preceded it.
-fn upsert_section_text(text: &str, section: &str, entries: &[(&str, &str)]) -> String {
-    let mut lines = drop_section_lines(text, section);
-    trim_trailing_blanks(&mut lines);
-    lines.push(String::new());
-    lines.push(format!("[{section}]"));
-    for (key, value) in entries {
-        if !value.is_empty() {
-            lines.push(format!("{key} = {}", quote(value)));
-        }
-    }
-    join_lines(lines)
-}
-
-fn remove_section_text(text: &str, section: &str) -> String {
-    let mut lines = drop_section_lines(text, section);
-    trim_trailing_blanks(&mut lines);
-    join_lines(lines)
-}
-
-/// Rewrite a numbered-key section from scratch, renumbering from 1.
-///
-/// Whole-section replacement rather than per-line surgery: the keys are
-/// positional, so removing one entry would otherwise leave a gap.
-pub fn set_list_file(section: &str, values: &[String]) {
-    let keys: Vec<(String, String)> = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| ((i + 1).to_string(), v.clone()))
-        .collect();
-    let entries: Vec<(&str, &str)> = keys
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    edit_config_file(|text| upsert_section_text(text, section, &entries));
-}
-
-pub fn upsert_quicklink_file(slug: &str, entries: &[(&str, &str)]) {
-    let section = format!("quicklinks.{slug}");
-    edit_config_file(|text| upsert_section_text(text, &section, entries));
-}
-
-pub fn remove_quicklink_file(slug: &str) {
-    let section = format!("quicklinks.{slug}");
-    edit_config_file(|text| remove_section_text(text, &section));
-}
-
-fn edit_config_file(edit: impl Fn(&str) -> String) {
-    let Some(path) = config_path() else { return };
-    let Some(text) = read_config(&path) else {
-        return;
-    };
-    if let Err(e) = write_file(&path, edit(&text).as_bytes()) {
-        crate::dlog!("config: could not write {}: {e}", path.display());
-    }
-}
-
-/// The config as it is on disk, or the default one while there is none.
-/// `None` when there is one that cannot be read, which must then never be
-/// written over.
-fn read_config(path: &Path) -> Option<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DEFAULT_FILE.to_string()),
-        Err(e) => {
-            crate::dlog!("config: could not read {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-/// Write a whole file in one step, so nothing ever reads half of one and a
-/// crash or a full disk leaves the old one as it was. A symlink is written
-/// through, not over: the config often is one, into a dotfiles repo.
-pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let Ok(target) = std::fs::canonicalize(path) else {
-        // Nothing there yet to lose.
-        return std::fs::write(path, bytes);
-    };
-    let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| {
-        std::fs::set_permissions(&tmp, std::fs::metadata(&target)?.permissions())?;
-        // Windows refuses while some other program has the old file open.
-        std::fs::rename(&tmp, &target).or_else(|_| std::fs::write(&target, bytes))
-    });
-    // Gone already, unless one of those failed.
-    let _ = std::fs::remove_file(&tmp);
-    written
-}
-
-pub fn upsert_alias_file(alias: &str, app_id: &str) {
-    edit_config_file(|text| upsert_alias_text(text, alias, app_id));
-}
-
-pub fn remove_alias_file(app_id: &str) {
-    edit_config_file(|text| remove_alias_text(text, app_id));
-}
-
-/// Reduce free text to a bare TOML key: lowercase, spaces to `-`, keep only
-/// `a-z 0-9 - _ .`. Used for both alias names and quicklink slugs, which are
-/// written as bare keys and section names respectively.
-pub fn sanitize_key(text: &str) -> String {
-    text.trim()
-        .to_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            'a'..='z' | '0'..='9' | '-' | '_' | '.' => Some(c),
-            ' ' => Some('-'),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Strip characters that the writer cannot represent. [`quote`] falls back to
-/// a basic string when a value contains `'`, so a value containing both quote
-/// styles would be unrepresentable. Double quotes are kept otherwise - a
-/// quicklink's `{argument name="query"}` needs them - and lose only to an
-/// apostrophe in the same value, the commoner of the two in names.
-pub fn sanitize_value(text: &str) -> String {
-    let both = text.contains('\'') && text.contains('"');
-    text.trim()
-        .chars()
-        .filter(|c| !(both && *c == '"') && !c.is_control())
-        .collect()
-}
-
-/// A folder or file path from the config, ready to use: `~` and `%NAME%`
-/// expanded, and the separators this system's.
-pub fn expand_path(path: &str) -> String {
-    let path = expand_env(&expand_home(path.trim()));
-    if cfg!(windows) {
-        path.replace('/', "\\")
-    } else {
-        path.replace('\\', "/")
-    }
-}
-
-/// A `[sources]` folder, ready to use. Its separators stay as written: the
-/// paths of what is in it, which history and aliases key on, begin with it.
-pub fn source_dir(path: &str) -> String {
-    expand_env(&expand_home(path))
-}
-
-/// Whether two paths name the same file, as far as spelling goes: Windows
-/// takes no notice of case.
-pub fn same_path(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
-
-/// `text` with a leading `~` - alone, or before a `\` or `/` - replaced by
-/// the user's home folder.
-pub fn expand_home(text: &str) -> String {
-    match text.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['\\', '/']) => {
-            match std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-                Ok(home) => format!("{home}{rest}"),
-                Err(_) => text.to_string(),
-            }
-        }
-        _ => text.to_string(),
-    }
-}
-
-/// `text` with each `%NAME%` replaced by that environment variable. One that
-/// is not set is left as written, as Windows itself leaves it.
-pub fn expand_env(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('%') else {
-            rest = &rest[start..];
-            break;
-        };
-        let name = &after[..end];
-        match std::env::var(name).ok().filter(|_| !name.is_empty()) {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(&rest[start..start + end + 2]),
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-pub fn config_path() -> Option<PathBuf> {
-    Some(base_dir("APPDATA", "XDG_CONFIG_HOME", ".config")?.join("config.toml"))
-}
-
-/// The folder for what apex keeps for itself on this machine: the launch
-/// history and the application index.
-pub fn state_dir() -> Option<PathBuf> {
-    base_dir("LOCALAPPDATA", "XDG_STATE_HOME", ".local/state")
-}
-
-/// Apex's folder in one of the system's base folders: the Windows variable
-/// that names it, or the XDG one with its default under the home folder.
-fn base_dir(windows: &str, xdg: &str, fallback: &str) -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        PathBuf::from(std::env::var_os(windows)?)
-    } else {
-        // The spec has a relative path ignored.
-        std::env::var_os(xdg)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback)))?
-    };
-    Some(base.join("apex"))
-}
-
 fn read_or_create() -> Option<String> {
     let path = config_path()?;
     let text = read_config(&path)?;
@@ -761,68 +275,6 @@ fn unquote(v: &str) -> &str {
     v
 }
 
-/// Quote a value for writing back to the file.
-///
-/// Prefers TOML *literal* strings (single quotes), which process no escape
-/// sequences - exactly matching this parser, and the only form in which a
-/// Windows path like `C:\Users\me` is both valid TOML and round-trips
-/// unchanged. Falls back to a basic string when the value contains a single
-/// quote; callers strip double quotes beforehand so the two can never clash.
-fn quote(v: &str) -> String {
-    if v.contains('\'') {
-        format!("\"{v}\"")
-    } else {
-        format!("'{v}'")
-    }
-}
-
-fn hotkey_from(values: &HashMap<(String, String), String>) -> Option<(u32, u32)> {
-    let mods = values.get(&("hotkey".to_string(), "modifiers".to_string()))?;
-    let key = values.get(&("hotkey".to_string(), "key".to_string()))?;
-    Some((parse_mods(mods)?, parse_key(key)?))
-}
-
-fn parse_mods(s: &str) -> Option<u32> {
-    let s = s.trim().to_lowercase();
-    if s == "none" {
-        return Some(0);
-    }
-    let mut mods = 0u32;
-    for part in s.split('+') {
-        mods |= match part.trim() {
-            "alt" => 0x1,
-            "ctrl" | "control" => 0x2,
-            "shift" => 0x4,
-            "win" | "super" => 0x8,
-            _ => return None,
-        };
-    }
-    Some(mods)
-}
-
-fn parse_key(s: &str) -> Option<u32> {
-    let s = s.trim().to_lowercase();
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c @ 'a'..='z'), None) => return Some(0x41 + (c as u32 - 'a' as u32)),
-        (Some(c @ '0'..='9'), None) => return Some(0x30 + (c as u32 - '0' as u32)),
-        _ => {}
-    }
-    if let Some(n) = s.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
-        if (1..=24).contains(&n) {
-            return Some(0x70 + n - 1);
-        }
-    }
-    match s.as_str() {
-        "space" => Some(0x20),
-        "escape" | "esc" => Some(0x1B),
-        "tab" => Some(0x09),
-        "enter" | "return" => Some(0x0D),
-        "grave" | "backtick" | "`" => Some(0xC0),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,7 +301,7 @@ mod tests {
 
     #[test]
     fn default_file_round_trips() {
-        let cfg = Config::from_text(DEFAULT_FILE);
+        let cfg = Config::from_text(DEFAULT_CONFIG);
         assert_eq!(cfg.hotkey_mods, DEFAULT_HOTKEY_MODS);
         assert_eq!(cfg.hotkey_vk, DEFAULT_HOTKEY_VK);
         assert!(cfg.plugin_enabled("search"));
@@ -872,11 +324,13 @@ mod tests {
         assert!(Config::from_text("[appearance]\nbackdrop = \"acrylic\"\n").acrylic());
         assert!(Config::from_text("[appearance]\nbackdrop = 'mica'\n").acrylic());
         assert!(!Config::from_text("[appearance]\nbackdrop = \"None\"\n").acrylic());
-        assert!(!Config::from_text("[appearance]\nanimation = false\n").flag(
-            "appearance",
-            "animation",
-            true
-        ));
+        assert!(
+            !Config::from_text("[appearance]\nanimation = false\n").flag(
+                "appearance",
+                "animation",
+                true
+            )
+        );
     }
 
     #[test]
@@ -900,7 +354,10 @@ mod tests {
     #[test]
     fn hash_inside_a_quoted_link_is_not_a_comment() {
         let cfg = Config::from_text("[quicklinks.x]\nlink = 'https://a.dev/docs#install'\n");
-        assert_eq!(cfg.subtables("quicklinks")[0].1["link"], "https://a.dev/docs#install");
+        assert_eq!(
+            cfg.subtables("quicklinks")[0].1["link"],
+            "https://a.dev/docs#install"
+        );
     }
 
     #[test]
@@ -911,9 +368,16 @@ mod tests {
         let out = upsert_section_text(
             text,
             "quicklinks.gh",
-            &[("name", "New"), ("link", r"C:\tools\x.exe"), ("open_with", "")],
+            &[
+                ("name", "New"),
+                ("link", r"C:\tools\x.exe"),
+                ("open_with", ""),
+            ],
         );
-        assert!(out.contains("# keep me"), "comments outside the block survive");
+        assert!(
+            out.contains("# keep me"),
+            "comments outside the block survive"
+        );
         assert!(out.contains("c = \"Chrome\""), "other sections survive");
         assert!(!out.contains("Old"));
         assert!(out.contains("name = 'New'"));
@@ -935,7 +399,11 @@ mod tests {
         assert_eq!(Config::from_text(&added).subtables("quicklinks").len(), 1);
 
         let removed = remove_section_text(&added, "quicklinks.new");
-        assert!(Config::from_text(&removed).subtables("quicklinks").is_empty());
+        assert!(
+            Config::from_text(&removed)
+                .subtables("quicklinks")
+                .is_empty()
+        );
         assert!(Config::from_text(&removed).general_flag("start_menu", false));
     }
 
@@ -1004,7 +472,10 @@ mod tests {
         let mode = std::fs::metadata(&real).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // Nothing of how it was done is left.
-        assert_eq!(std::fs::read_dir(real.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(real.parent().unwrap()).unwrap().count(),
+            1
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1100,7 +571,10 @@ mod tests {
         assert!(out.contains("start_menu = true"));
         assert!(out.contains("search = true"));
         // The trailing comment survives the rewrite.
-        assert!(out.contains("start_on_startup = false  # trailing note"), "{out}");
+        assert!(
+            out.contains("start_on_startup = false  # trailing note"),
+            "{out}"
+        );
 
         let cfg = Config::from_text(&out);
         assert!(!cfg.general_flag("start_on_startup", true));
@@ -1110,7 +584,12 @@ mod tests {
     #[test]
     fn general_flag_write_back_adds_missing_key_and_section() {
         // Key absent, section present.
-        let added = upsert_key_text("[general]\nstart_menu = true\n", "general", "tray_icon", "false");
+        let added = upsert_key_text(
+            "[general]\nstart_menu = true\n",
+            "general",
+            "tray_icon",
+            "false",
+        );
         assert!(!Config::from_text(&added).general_flag("tray_icon", true));
 
         // Section absent entirely.
@@ -1135,18 +614,6 @@ mod tests {
         assert!(!cfg.general_flag("start_menu", true));
         assert!(cfg.general_flag("start_on_startup", true));
         assert!(!cfg.general_flag("unknown", false));
-    }
-
-    #[test]
-    fn key_names() {
-        assert_eq!(parse_key("a"), Some(0x41));
-        assert_eq!(parse_key("Z"), Some(0x5A));
-        assert_eq!(parse_key("7"), Some(0x37));
-        assert_eq!(parse_key("f1"), Some(0x70));
-        assert_eq!(parse_key("f24"), Some(0x87));
-        assert_eq!(parse_key("f25"), None);
-        assert_eq!(parse_key("space"), Some(0x20));
-        assert_eq!(parse_key("nope"), None);
     }
 
     #[test]
@@ -1182,15 +649,6 @@ mod tests {
         let out = remove_alias_text(text, "Terminal.App");
         assert!(!out.contains("tt"));
         assert!(out.contains("vs = \"Code.App\""));
-    }
-
-    #[test]
-    fn modifier_combos() {
-        assert_eq!(parse_mods("ctrl"), Some(0x2));
-        assert_eq!(parse_mods("Ctrl+Shift"), Some(0x6));
-        assert_eq!(parse_mods("win+alt"), Some(0x9));
-        assert_eq!(parse_mods("none"), Some(0));
-        assert_eq!(parse_mods("hyper"), None);
     }
 
     #[test]

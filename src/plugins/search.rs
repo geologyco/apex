@@ -181,10 +181,7 @@ impl Plugin for Search {
             if added == limit {
                 break;
             }
-            if out
-                .iter()
-                .any(|i| i.plugin == ID && i.payload == e.app_id)
-            {
+            if out.iter().any(|i| i.plugin == ID && i.payload == e.app_id) {
                 continue;
             }
             out.push(make_item(e, self.alias_of(&e.app_id).as_deref(), 0));

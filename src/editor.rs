@@ -24,10 +24,14 @@ pub enum Edit<'a> {
     Text(&'a str),
     /// Delete backwards: the selection, else one char, else (`word`) to the
     /// start of the previous word.
-    Backspace { word: bool },
+    Backspace {
+        word: bool,
+    },
     /// Delete forwards: the selection, else one char, else (`word`) to the
     /// start of the next word.
-    Delete { word: bool },
+    Delete {
+        word: bool,
+    },
     /// Move the caret; `select` extends the selection instead of collapsing
     /// it, `word` jumps by words for `Left`/`Right`.
     Move {

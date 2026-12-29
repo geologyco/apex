@@ -63,7 +63,7 @@ use crate::app::{App, Key, UiOutcome};
 use crate::canvas::Canvas;
 use crate::editor::Edit;
 use crate::plugin::ShellCommand;
-use crate::render::{Font, Placement, ROW_H, WINDOW_WIDTH};
+use crate::scene::{Font, Placement, ROW_H, WINDOW_WIDTH};
 
 const CARET_BLINK: Duration = Duration::from_millis(530);
 /// How long the keyboard has to be gone before the window follows it.
@@ -182,7 +182,12 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             PollFd::new(&listener, PollFlags::IN),
             PollFd::new(&woken, PollFlags::IN),
         ];
-        fds.extend(shell.pasted.iter().map(|p| PollFd::new(&p.0, PollFlags::IN)));
+        fds.extend(
+            shell
+                .pasted
+                .iter()
+                .map(|p| PollFd::new(&p.0, PollFlags::IN)),
+        );
         if let Err(e) = poll(&mut fds, wait.as_ref())
             && e != rustix::io::Errno::INTR
         {
@@ -225,7 +230,9 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
     }
     if shell.quit == Some(ShellCommand::Restart) {
         // In place of this one, whose lock goes with it, and in sight.
-        return Err(std::process::Command::new(crate::setup::own_path()?).exec().into());
+        return Err(std::process::Command::new(crate::setup::own_path()?)
+            .exec()
+            .into());
     }
     let _ = std::fs::remove_file(&socket);
     Ok(())
@@ -320,8 +327,16 @@ impl Frames {
         let file = rustix::fs::memfd_create("apex", rustix::fs::MemfdFlags::CLOEXEC)?;
         rustix::fs::ftruncate(&file, 2 * size as u64)?;
         let access = ProtFlags::READ | ProtFlags::WRITE;
-        let pixels =
-            unsafe { mmap(std::ptr::null_mut(), 2 * size, access, MapFlags::SHARED, &file, 0)? };
+        let pixels = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                2 * size,
+                access,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )?
+        };
         let pool = shm.create_pool(file.as_fd(), 2 * size as i32, qh, ());
         let buffers = [0, 1].map(|i| {
             let (width, height) = (width as i32, height as i32);
@@ -431,7 +446,9 @@ impl Shell {
                 .inspect_err(|e| crate::dlog!("window: no memory for frames: {e}"))
                 .ok();
         }
-        let Some(frames) = &mut view.frames else { return };
+        let Some(frames) = &mut view.frames else {
+            return;
+        };
         // Both in use: the one that is given back gets drawn in.
         let Some(free) = frames.busy.iter().position(|busy| !busy) else {
             return;
@@ -459,7 +476,8 @@ impl Shell {
             viewport.set_destination(WINDOW_WIDTH as i32, view.height as i32);
         }
         view.surface.attach(Some(&frames.buffers[free]), 0, 0);
-        view.surface.damage_buffer(0, 0, width as i32, height as i32);
+        view.surface
+            .damage_buffer(0, 0, width as i32, height as i32);
         view.surface.frame(&self.qh, ());
         view.surface.commit();
         view.waiting = true;

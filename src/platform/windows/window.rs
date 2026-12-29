@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering:
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -31,6 +30,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
@@ -43,7 +43,7 @@ use windows::core::*;
 use crate::app::{App, Key, UiOutcome};
 use crate::editor::Edit;
 use crate::plugin::ShellCommand;
-use crate::render;
+use crate::scene;
 
 const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
@@ -514,8 +514,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             // menu, see `dismiss_start_menu`) is not the chord and must reach
             // the shell rather than be swallowed here. Only apex's own is
             // excluded - injected keys from a macro tool still summon apex.
-            let own_injection =
-                (info.flags.0 & LLKHF_INJECTED.0) != 0 && toggle_suppressed();
+            let own_injection = (info.flags.0 & LLKHF_INJECTED.0) != 0 && toggle_suppressed();
             if info.vkCode == HOOK_VK.load(Relaxed) && !own_injection {
                 if is_down {
                     if chord_matches(HOOK_MODS.load(Relaxed)) {
@@ -620,7 +619,7 @@ unsafe fn repaint(hwnd: HWND) {
         }
 
         let scale_px = app.dpi / 96.0;
-        let width = (render::WINDOW_WIDTH * scale_px) as u32;
+        let width = (scene::WINDOW_WIDTH * scale_px) as u32;
         let height = (app.content_height() * scale_px) as u32;
         // The frame is painted in place, so the window must already be the
         // frame's size: a form can make the content taller than the list.
@@ -637,7 +636,7 @@ unsafe fn repaint(hwnd: HWND) {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        let place = render::Placement {
+        let place = scene::Placement {
             width,
             height,
             dpi: app.dpi,
@@ -668,12 +667,7 @@ unsafe fn nudge_caret(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_APP_TOGGLE => {
@@ -801,7 +795,7 @@ unsafe extern "system" fn wndproc(
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 // Three rows per notch, the usual Windows convention.
-                let dips = delta / WHEEL_DELTA as f32 * render::ROW_H * 3.0;
+                let dips = delta / WHEEL_DELTA as f32 * scene::ROW_H * 3.0;
                 if let Some(app) = app_mut(hwnd)
                     && app.scroll_by(dips)
                 {
@@ -1251,9 +1245,9 @@ unsafe fn show(hwnd: HWND) {
                 a.refresh_on_show();
                 a.content_height()
             }
-            None => render::INPUT_H,
+            None => scene::INPUT_H,
         };
-        let w = (render::WINDOW_WIDTH * scale) as i32;
+        let w = (scene::WINDOW_WIDTH * scale) as i32;
         let h = (content_h * scale) as i32;
         let x = work.left + (work.right - work.left - w) / 2;
         let y = work.top + (work.bottom - work.top) / 5;
