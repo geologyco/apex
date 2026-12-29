@@ -39,7 +39,9 @@ export WAYLAND_DISPLAY=wayland-1 XDG_CURRENT_DESKTOP=sway
 SWAYSOCK=$(compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock")
 export SWAYSOCK
 
-foot --title 'notes.md' sleep 600 &
+# A keyboard that stays: without any, no window keeps the focus.
+wtype -s 600000 &
+foot --title 'notes.md' sleep 600 2> /dev/null &
 printf 'cargo test --release' | wl-copy
 "$apex" daemon 2> "$out/apex.log" &
 until [ -s "$XDG_STATE_HOME/apex/index.bin" ]; do sleep 0.1; done

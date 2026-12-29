@@ -82,6 +82,20 @@ fn drawing_only_what_changed_gives_the_same_picture_as_drawing_it_all() {
 }
 
 #[test]
+fn moving_to_a_screen_of_another_scale_leaves_nothing_of_the_old_one() {
+    let app = app();
+    let (small, large) = (place(&app, 96.0), place(&app, 144.0));
+    let mut r = renderer(&small);
+    r.draw(&app.frame(), &small, Band::ALL);
+    r.canvas.without_window(&large);
+    r.draw(&app.frame(), &large, Band::ALL);
+    let moved = r.canvas.drawn();
+    let mut r = renderer(&large);
+    r.draw(&app.frame(), &large, Band::ALL);
+    assert!(moved == r.canvas.drawn());
+}
+
+#[test]
 fn the_window_is_see_through_only_when_there_is_a_blur_behind_it() {
     let app = app();
     let place = place(&app, 96.0);
