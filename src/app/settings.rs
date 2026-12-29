@@ -40,6 +40,7 @@ fn settings() -> [(&'static str, Vec<Setting>); 3] {
     if crate::platform::HAS_TRAY {
         general.push(setting("general", "tray_icon", "Tray Icon", ON));
     }
+    general.push(setting("general", "website_icons", "Website Icons", ON));
     let plugins = crate::plugins::ALL
         .into_iter()
         // Without them there would be no way back here.
@@ -163,6 +164,12 @@ impl App {
         match s.section {
             "appearance" => self.read_appearance(&config),
             "plugins" => self.read_plugins(&config),
+            _ if s.key == "website_icons" => {
+                let links = crate::plugins::quicklinks::ID;
+                if let Some(p) = self.plugins.iter_mut().find(|p| p.id() == links) {
+                    p.refresh();
+                }
+            }
             _ => crate::setup::ensure(&config),
         }
         self.requery();

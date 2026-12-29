@@ -316,5 +316,7 @@ Additional plugins. Disabled ones are never constructed and cost nothing.
 ## Non-goals
 
 - Electron, webviews, or any bundled runtime
-- Telemetry or network calls in the core
+- Telemetry, or network calls in the core. The one use of the network is the
+  icons of the websites that quicklinks lead to: fetched once by a helper that
+  then ends, from those websites only, and off with `website_icons = false`
 - Features that cost memory when switched off

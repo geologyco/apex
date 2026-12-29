@@ -5,6 +5,9 @@
 # Start apex when you log in. This writes ~/.config/autostart/apex.desktop; a
 # compositor without XDG autostart, like Hyprland, should run `apex daemon` itself.
 start_on_startup = false
+# Give a quicklink the icon of its website. Apex fetches each once, from that
+# website, and uses the network for nothing else.
+website_icons = true
 
 [appearance]
 # "none" paints the window solid. Otherwise the desktop shows through it, blurred

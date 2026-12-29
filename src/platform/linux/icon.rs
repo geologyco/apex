@@ -4,7 +4,7 @@
 //! Only the index helper reads theme icons. Many are SVGs, and the library
 //! that draws those is large, so it is loaded only once one is needed.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
@@ -45,6 +45,10 @@ pub fn app() -> Option<Icon> {
         .first_chunk()
         .unwrap();
 
+    png(&PNG)
+}
+
+fn png(bytes: &[u8]) -> Option<Icon> {
     unsafe extern "C" fn read(rest: *mut c_void, out: *mut u8, len: u32) -> c_int {
         /// `CAIRO_STATUS_READ_ERROR`
         const READ_ERROR: c_int = 10;
@@ -57,9 +61,70 @@ pub fn app() -> Option<Icon> {
         0
     }
 
-    let mut rest = &PNG[..];
+    let mut rest = bytes;
     let closure: *mut &[u8] = &mut rest;
     scaled(unsafe { cairo_image_surface_create_from_png_stream(read, closure.cast()) })
+}
+
+/// A picture in any of the formats that websites have theirs in.
+pub fn decode(bytes: &[u8]) -> Option<Icon> {
+    if bytes.starts_with(b"\x89PNG") {
+        return png(bytes);
+    }
+    if bytes.trim_ascii_start().starts_with(b"<") {
+        type Open = unsafe extern "C" fn(*const u8, usize, *mut *mut c_void) -> *mut c_void;
+        return unsafe {
+            let open: Open = function(RSVG, c"rsvg_handle_new_from_data")?;
+            svg(open(bytes.as_ptr(), bytes.len(), null_mut()))
+        };
+    }
+    png(&to_png(bytes)?)
+}
+
+/// The rest of the formats, by way of the library that GTK reads them with.
+fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    const PIXBUF: &CStr = c"libgdk_pixbuf-2.0.so.0";
+    type New = unsafe extern "C" fn() -> *mut c_void;
+    type Write = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int;
+    type Close = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int;
+    type Get = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type Save = unsafe extern "C" fn(
+        *mut c_void,
+        *mut *mut u8,
+        *mut usize,
+        *const c_char,
+        *mut *mut c_char,
+        *mut *mut c_char,
+        *mut *mut c_void,
+    ) -> c_int;
+    unsafe {
+        let new: New = function(PIXBUF, c"gdk_pixbuf_loader_new")?;
+        let write: Write = function(PIXBUF, c"gdk_pixbuf_loader_write")?;
+        let close: Close = function(PIXBUF, c"gdk_pixbuf_loader_close")?;
+        let get: Get = function(PIXBUF, c"gdk_pixbuf_loader_get_pixbuf")?;
+        let save: Save = function(PIXBUF, c"gdk_pixbuf_save_to_bufferv")?;
+        let loader = new();
+        let read = write(loader, bytes.as_ptr(), bytes.len(), null_mut()) != 0;
+        // It has to be closed in any case.
+        let read = close(loader, null_mut()) != 0 && read;
+        let (mut png, mut size) = (null_mut(), 0);
+        let none = null_mut();
+        let picture = if read { get(loader) } else { null_mut() };
+        let done = !picture.is_null()
+            && save(
+                picture,
+                &mut png,
+                &mut size,
+                c"png".as_ptr(),
+                none,
+                none,
+                null_mut(),
+            ) != 0;
+        let copy = done.then(|| std::slice::from_raw_parts(png, size).to_vec());
+        g_free(png.cast());
+        g_object_unref(loader);
+        copy
+    }
 }
 
 /// The icon for a file in a source folder. Only scripts have one; the rest
@@ -74,7 +139,11 @@ pub fn from_path(path: &str) -> Option<Icon> {
 fn from_file(path: &Path) -> Option<Icon> {
     let name = CString::new(path.to_str()?).ok()?;
     if path.extension().is_some_and(|e| e == "svg") {
-        return svg(&name);
+        type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void;
+        return unsafe {
+            let open: Open = function(RSVG, c"rsvg_handle_new_from_file")?;
+            svg(open(name.as_ptr(), null_mut()))
+        };
     }
     scaled(unsafe { cairo_image_surface_create_from_png(name.as_ptr()) })
 }
@@ -102,51 +171,38 @@ fn scaled(image: *mut Surface) -> Option<Icon> {
     }
 }
 
-type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void;
-type Render =
-    unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int;
+const RSVG: &CStr = c"librsvg-2.so.2";
 
-/// The functions apex needs of librsvg.
-struct Rsvg {
-    open: Open,
-    render: Render,
-}
-
-fn rsvg() -> Option<&'static Rsvg> {
+/// A function of a library that is only loaded once it is needed, and need
+/// not be there. `F` has to be the type of it.
+unsafe fn function<F>(library: &CStr, name: &CStr) -> Option<F> {
     unsafe extern "C" {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     }
     const RTLD_LAZY: c_int = 1;
-    static RSVG: std::sync::OnceLock<Option<Rsvg>> = std::sync::OnceLock::new();
-    RSVG.get_or_init(|| unsafe {
-        let library = dlopen(c"librsvg-2.so.2".as_ptr(), RTLD_LAZY);
+    unsafe {
+        let library = dlopen(library.as_ptr(), RTLD_LAZY);
         if library.is_null() {
-            crate::dlog!("icon: no librsvg, so no SVG icons");
+            crate::dlog!("icon: some cannot be drawn without {name:?}");
             return None;
         }
-        let open = dlsym(library, c"rsvg_handle_new_from_file".as_ptr());
-        let render = dlsym(library, c"rsvg_handle_render_document".as_ptr());
-        if open.is_null() || render.is_null() {
-            return None;
-        }
-        Some(Rsvg {
-            open: std::mem::transmute::<*mut c_void, Open>(open),
-            render: std::mem::transmute::<*mut c_void, Render>(render),
-        })
-    })
-    .as_ref()
+        let function = dlsym(library, name.as_ptr());
+        (!function.is_null()).then(|| std::mem::transmute_copy(&function))
+    }
 }
 
-fn svg(path: &std::ffi::CStr) -> Option<Icon> {
-    let rsvg = rsvg()?;
+/// Takes over an SVG that the library has opened, and draws it.
+unsafe fn svg(handle: *mut c_void) -> Option<Icon> {
+    type Render =
+        unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int;
+    if handle.is_null() {
+        return None;
+    }
     unsafe {
-        let handle = (rsvg.open)(path.as_ptr(), null_mut());
-        if handle.is_null() {
-            return None;
-        }
+        let render: Render = function(RSVG, c"rsvg_handle_render_document")?;
         let whole = [0.0, 0.0, PX as f64, PX as f64];
-        let icon = drawn(|cr| (rsvg.render)(handle, cr, &whole, null_mut()) != 0);
+        let icon = drawn(|cr| render(handle, cr, &whole, null_mut()) != 0);
         g_object_unref(handle);
         icon
     }

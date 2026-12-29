@@ -20,9 +20,11 @@
 //! The file lives beside the launch history: machine-local, rebuilt on
 //! demand, safe to delete.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -130,30 +132,35 @@ pub fn helper_main() {
     }
 }
 
-/// Run the helper and wait for it. Returns whether it finished cleanly, in
-/// which case [`load`] returns what it wrote.
-pub fn run_helper() -> bool {
-    // The program that is running, even once an update has replaced its file.
-    #[cfg(not(windows))]
-    let exe = PathBuf::from("/proc/self/exe");
-    #[cfg(windows)]
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let mut helper = std::process::Command::new(&exe);
+/// `program`, to be run out of sight and with no input.
+pub fn unseen(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        /// CREATE_NO_WINDOW: debug builds are console apps, and a console
-        /// flashing up at every start would be absurd.
+        /// CREATE_NO_WINDOW: a console flashing up at every start would be
+        /// absurd.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        helper.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = helper
-        .arg(HELPER_FLAG)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    command
+}
+
+/// Run this same program with `args`, and wait for it. Returns whether it
+/// finished cleanly.
+pub fn run_helper(args: impl IntoIterator<Item = String>, out: Stdio) -> bool {
+    // The program that is running, even once an update has replaced its file.
+    #[cfg(target_os = "linux")]
+    let exe = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let child = unseen(&exe)
+        .args(args)
+        .stdout(out)
+        .stderr(Stdio::null())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -486,6 +493,23 @@ mod tests {
             back.fallback.as_ref().unwrap(),
             back.apps[1].icon.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn a_new_index_takes_the_place_of_one_whose_icons_are_in_use() {
+        let path = crate::config::state_dir().unwrap().join("in-use.bin");
+        let write = |fill| {
+            let index = AppIndex {
+                apps: vec![app("Alpha", Some(icon(fill)))],
+                ..Default::default()
+            };
+            crate::config::write_file(&path, &encode(&index)).expect("written");
+            read(&path).expect("read").apps.remove(0).icon.unwrap()
+        };
+        let old = write(1);
+        let new = write(2);
+        assert_eq!(*new.bgra(), [2; 16]);
+        assert_eq!(*old.bgra(), [1; 16]);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! and refreshing happen on a background thread; results are swapped in on
 //! the first query that finds them ready.
 
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -99,7 +100,8 @@ fn spawn_index(rebuild: Rebuild) -> Receiver<Vec<AppEntry>> {
             delivered = tx.send(entries_of(index)).is_ok();
             crate::window::list_changed();
         }
-        let fresh = if appindex::run_helper() {
+        let helper = [appindex::HELPER_FLAG.to_string()];
+        let fresh = if appindex::run_helper(helper, Stdio::null()) {
             appindex::load()
         } else {
             crate::dlog!("search: index helper failed, indexing in-process");

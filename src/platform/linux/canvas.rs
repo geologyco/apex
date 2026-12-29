@@ -164,6 +164,11 @@ pub mod c {
     unsafe extern "C" {
         pub fn g_object_unref(object: *mut c_void);
     }
+
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        pub fn g_free(memory: *mut c_void);
+    }
 }
 use c::*;
 
@@ -182,12 +187,18 @@ pub struct Canvas {
     layout: *mut Layout,
     /// One per [`Font`], in its order.
     fonts: Vec<*mut FontDesc>,
-    /// The icons that have been drawn, at the size they are drawn at: scaling
-    /// one takes ten times as long as copying it. By the address of the icon,
-    /// which being here keeps from being reused, and that size.
-    icons: HashMap<(*const Icon, i32), (Arc<Icon>, Vec<u8>)>,
+    /// The icons that have been drawn, by their address and their size.
+    icons: HashMap<(*const Icon, i32), Scaled>,
     /// Multiplies the alpha of everything drawn.
     opacity: f32,
+}
+
+/// An icon at the size it is drawn at: scaling one takes ten times as long as
+/// copying it.
+struct Scaled {
+    /// Keeps its address from being reused.
+    _icon: Arc<Icon>,
+    pixels: Vec<u8>,
 }
 
 impl Canvas {
@@ -390,13 +401,14 @@ impl Canvas {
         let pixels = |dips: f32| (dips * self.scale).round();
         let side = pixels(rect.right - rect.left) as i32;
         let (x, y) = (pixels(rect.left) as f64, pixels(rect.top) as f64);
-        let (_, scaled) = self
-            .icons
-            .entry((Arc::as_ptr(icon), side))
-            .or_insert_with(|| (icon.clone(), scaled(icon, side)));
+        let key = (Arc::as_ptr(icon), side);
+        let drawn = self.icons.entry(key).or_insert_with(|| Scaled {
+            pixels: scaled(icon, side),
+            _icon: icon.clone(),
+        });
         unsafe {
             // Never written to, for all that Cairo asks for it to be.
-            let pixels = scaled.as_mut_ptr();
+            let pixels = drawn.pixels.as_mut_ptr();
             let surface = cairo_image_surface_create_for_data(pixels, ARGB32, side, side, side * 4);
             cairo_save(self.cr);
             cairo_identity_matrix(self.cr);

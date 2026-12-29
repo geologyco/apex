@@ -1,15 +1,30 @@
 //! Turning Windows icon handles into the plain BGRA buffers the renderer
 //! wants.
 //!
-//! Two sources, one output format: shell items (real app icons) and the
-//! shell's stock icon set (generic fallbacks). Both end up as premultiplied
-//! BGRA in a [`crate::plugin::Icon`], which is device-independent and so
-//! survives render-target recreation.
+//! Three sources, one output format: shell items (real app icons), the
+//! shell's stock icon set (generic fallbacks) and picture files (those of
+//! websites). All end up as premultiplied BGRA in a [`crate::plugin::Icon`],
+//! which is device-independent and so survives render-target recreation.
 
 use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_SVG_ATTRIBUTE_POD_TYPE_FLOAT, D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX,
+    D2D1_SVG_ATTRIBUTE_STRING_TYPE_SVG, D2D1_SVG_VIEWBOX, D2D1CreateFactory, ID2D1DeviceContext5,
+    ID2D1Factory,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, ReleaseDC,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -20,7 +35,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, w};
 
 use crate::plugin::{Icon, Stock};
 
@@ -96,6 +111,120 @@ pub fn app() -> Option<Icon> {
         let icon = from_hicon(hicon);
         let _ = DestroyIcon(hicon);
         icon
+    }
+}
+
+/// A picture in any of the formats that websites have theirs in.
+pub fn decode(bytes: &[u8]) -> Option<Icon> {
+    unsafe { picture(bytes) }
+        .inspect_err(|e| crate::dlog!("icon: not a picture: {e}"))
+        .ok()
+}
+
+unsafe fn picture(bytes: &[u8]) -> windows::core::Result<Icon> {
+    unsafe {
+        // Done already on most threads this is called on.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        if bytes.trim_ascii_start().starts_with(b"<") {
+            return svg(&wic, &stream);
+        }
+        let null = std::ptr::null();
+        let decoder = wic.CreateDecoderFromStream(&stream, null, WICDecodeMetadataCacheOnDemand)?;
+        // An .ico has one for each size: the smallest that is large enough,
+        // or the largest there is.
+        let side = ICON_PX as u32;
+        let mut best: Option<(u32, _, u32, u32)> = None;
+        for i in 0..decoder.GetFrameCount()? {
+            let frame = decoder.GetFrame(i)?;
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height)?;
+            let large = width.max(height);
+            let rank = if large < side {
+                u32::MAX - large
+            } else {
+                large
+            };
+            if best.as_ref().is_none_or(|(before, ..)| rank < *before) {
+                best = Some((rank, frame, width, height));
+            }
+        }
+        let (_, frame, width, height) = best.ok_or_else(windows::core::Error::empty)?;
+        let premultiplied = wic.CreateFormatConverter()?;
+        premultiplied.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        // As large as fits, in the middle.
+        let fit = |of: u32| (of * side / width.max(height)).max(1);
+        let (width, height) = (fit(width), fit(height));
+        let scaled = wic.CreateBitmapScaler()?;
+        scaled.Initialize(
+            &premultiplied,
+            width,
+            height,
+            WICBitmapInterpolationModeFant,
+        )?;
+        let mut bgra = vec![0; (side * side * 4) as usize];
+        let at = ((side - height) / 2 * side + (side - width) / 2) * 4;
+        scaled.CopyPixels(std::ptr::null(), side * 4, &mut bgra[at as usize..])?;
+        Ok(Icon::new(side, side, bgra))
+    }
+}
+
+/// Direct2D reads those, and the imaging library does not.
+unsafe fn svg(wic: &IWICImagingFactory, stream: &IStream) -> windows::core::Result<Icon> {
+    let side = ICON_PX as u32;
+    let size = D2D_SIZE_F {
+        width: side as f32,
+        height: side as f32,
+    };
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    unsafe {
+        let format = &GUID_WICPixelFormat32bppPBGRA;
+        let bitmap = wic.CreateBitmap(side, side, format, WICBitmapCacheOnLoad)?;
+        let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let target = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+        let target: ID2D1DeviceContext5 = target.cast()?;
+        let drawing = target.CreateSvgDocument(stream, size)?;
+        let root = drawing.GetRoot()?;
+        // One that only says how large it is would be drawn at that size.
+        if !root.IsAttributeSpecified(w!("viewBox"), None).as_bool() {
+            let length = |name| {
+                let mut length = 0.0f32;
+                let (kind, to) = (D2D1_SVG_ATTRIBUTE_POD_TYPE_FLOAT, &raw mut length);
+                root.GetAttributeValue2(name, kind, to.cast(), size_of::<f32>() as u32)?;
+                windows::core::Result::Ok(length)
+            };
+            let all = D2D1_SVG_VIEWBOX {
+                width: length(w!("width"))?,
+                height: length(w!("height"))?,
+                ..Default::default()
+            };
+            let (kind, from) = (D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &raw const all);
+            root.SetAttributeValue2(w!("viewBox"), kind, from.cast(), size_of_val(&all) as u32)?;
+        }
+        for name in [w!("width"), w!("height")] {
+            root.SetAttributeValue3(name, D2D1_SVG_ATTRIBUTE_STRING_TYPE_SVG, w!("100%"))?;
+        }
+        target.BeginDraw();
+        target.Clear(None);
+        target.DrawSvgDocument(&drawing);
+        target.EndDraw(None, None)?;
+        let mut bgra = vec![0; (side * side * 4) as usize];
+        bitmap.CopyPixels(std::ptr::null(), side * 4, &mut bgra)?;
+        Ok(Icon::new(side, side, bgra))
     }
 }
 
