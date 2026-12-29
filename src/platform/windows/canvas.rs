@@ -22,7 +22,7 @@ use windows::core::*;
 pub use windows::core::Error;
 
 use crate::plugin::Icon;
-use crate::render::{Color, Font, INK_BOX, INPUT_H, Ink, Placement, Rect};
+use crate::scene::{Color, Font, INK_BOX, INPUT_H, Ink, Placement, Rect};
 
 pub struct Canvas {
     dwrite: IDWriteFactory,
@@ -407,13 +407,7 @@ impl Canvas {
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();
         unsafe {
             layout
-                .HitTestPoint(
-                    x,
-                    INPUT_H / 2.0,
-                    &mut trailing,
-                    &mut inside,
-                    &mut metrics,
-                )
+                .HitTestPoint(x, INPUT_H / 2.0, &mut trailing, &mut inside, &mut metrics)
                 .ok()?;
         }
         let mut units_left = metrics.textPosition as usize

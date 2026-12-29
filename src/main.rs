@@ -21,26 +21,13 @@ mod config;
 mod editor;
 mod frecency;
 mod fuzzy;
+mod platform;
 mod plugin;
 mod plugins;
-mod render;
+mod scene;
 
-// What each system does its own way: Windows' here in `src`, Linux's in
-// `src/linux`, the same names in both.
-#[cfg_attr(not(windows), path = "linux/apps.rs")]
-mod apps;
-#[cfg_attr(not(windows), path = "linux/canvas.rs")]
-mod canvas;
-#[cfg_attr(not(windows), path = "linux/icon.rs")]
-mod icon;
-#[cfg_attr(not(windows), path = "linux/launch.rs")]
-mod launch;
-#[cfg_attr(not(windows), path = "linux/script.rs")]
-mod script;
-#[cfg_attr(not(windows), path = "linux/setup.rs")]
-mod setup;
-#[cfg_attr(not(windows), path = "linux/window.rs")]
-mod window;
+// Named here so that the rest reads `crate::launch`, whatever the system.
+use platform::{apps, canvas, icon, launch, script, setup, window};
 
 /// Construct the set of enabled plugins. Disabled plugins are never built,
 /// so they cost zero memory and zero startup time.

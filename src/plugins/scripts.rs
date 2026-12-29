@@ -93,9 +93,7 @@ impl Scripts {
     }
 
     fn find(&self, path: &str) -> Option<&Entry> {
-        self.entries
-            .iter()
-            .find(|e| same_path(&e.path, path))
+        self.entries.iter().find(|e| same_path(&e.path, path))
     }
 
     fn item(&self, e: &Entry, alias: Option<&str>, score: i32) -> ResultItem {

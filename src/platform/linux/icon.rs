@@ -40,7 +40,13 @@ fn drawn(draw: impl FnOnce(*mut Cairo) -> bool) -> Option<Icon> {
 pub fn stock(which: Stock) -> Option<Icon> {
     // Lines through these points, on a square of 24.
     let lines: &[&[(f64, f64)]] = match which {
-        Stock::Application => &[&[(5.0, 5.0), (19.0, 5.0), (19.0, 19.0), (5.0, 19.0), (5.0, 5.0)]],
+        Stock::Application => &[&[
+            (5.0, 5.0),
+            (19.0, 5.0),
+            (19.0, 19.0),
+            (5.0, 19.0),
+            (5.0, 5.0),
+        ]],
         Stock::Folder => &[&[
             (3.0, 6.5),
             (9.0, 6.5),
@@ -52,7 +58,13 @@ pub fn stock(which: Stock) -> Option<Icon> {
         ]],
         Stock::Internet => &[&[(3.5, 12.0), (20.5, 12.0)]],
         Stock::Script => &[
-            &[(3.5, 5.0), (20.5, 5.0), (20.5, 19.0), (3.5, 19.0), (3.5, 5.0)],
+            &[
+                (3.5, 5.0),
+                (20.5, 5.0),
+                (20.5, 19.0),
+                (3.5, 19.0),
+                (3.5, 5.0),
+            ],
             &[(7.0, 9.5), (10.0, 12.0), (7.0, 14.5)],
             &[(12.5, 15.0), (16.5, 15.0)],
         ],
@@ -85,7 +97,7 @@ pub fn stock(which: Stock) -> Option<Icon> {
 
 /// Apex's own icon: the PNG of 48 pixels in `apex.ico`.
 pub fn app() -> Option<Icon> {
-    static PNG: [u8; 4073] = *include_bytes!("../../assets/apex.ico")
+    static PNG: [u8; 4073] = *include_bytes!("../../../assets/apex.ico")
         .split_at(4569)
         .1
         .first_chunk()
@@ -151,7 +163,8 @@ fn scaled(image: *mut Surface) -> Option<Icon> {
 /// The three functions apex needs of librsvg.
 struct Rsvg {
     open: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
-    render: unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int,
+    render:
+        unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int,
 }
 
 fn rsvg() -> Option<&'static Rsvg> {
@@ -284,7 +297,10 @@ fn parse_index(text: &str) -> (Vec<&str>, Vec<&str>) {
     // Larger icons shrink well, so they go before smaller ones.
     folders.sort_by_key(|(_, [size, min, max, scale])| {
         let or_size = |n: &u32| if *n == 0 { *size } else { *n } * scale;
-        (PX.saturating_sub(or_size(max)), or_size(min).saturating_sub(PX))
+        (
+            PX.saturating_sub(or_size(max)),
+            or_size(min).saturating_sub(PX),
+        )
     });
     (folders.into_iter().map(|(name, _)| name).collect(), parents)
 }
@@ -304,14 +320,25 @@ mod tests {
         let (folders, parents) = parse_index(text);
         assert_eq!(
             folders,
-            ["scalable/apps", "32x32@2/apps", "256x256/apps", "48x48/apps", "16x16/apps"]
+            [
+                "scalable/apps",
+                "32x32@2/apps",
+                "256x256/apps",
+                "48x48/apps",
+                "16x16/apps"
+            ]
         );
         assert_eq!(parents, ["Papa", "hicolor"]);
     }
 
     #[test]
     fn apex_and_the_plain_icons_have_something_on_them() {
-        let plain = [Stock::Application, Stock::Folder, Stock::Internet, Stock::Script];
+        let plain = [
+            Stock::Application,
+            Stock::Folder,
+            Stock::Internet,
+            Stock::Script,
+        ];
         for icon in plain.map(stock).into_iter().chain([app()]) {
             let icon = icon.unwrap();
             assert_eq!(icon.bgra.len(), (icon.width * icon.height * 4) as usize);

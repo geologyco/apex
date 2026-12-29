@@ -11,7 +11,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use crate::plugin::Icon;
-use crate::render::{Color, Font, Ink, Placement, Rect};
+use crate::scene::{Color, Font, Ink, Placement, Rect};
 
 /// Nothing here fails: out of memory, both libraries end the program.
 pub type Error = std::convert::Infallible;
@@ -242,7 +242,13 @@ impl Canvas {
     fn rect(&self, r: &Rect) {
         let (width, height) = (r.right - r.left, r.bottom - r.top);
         unsafe {
-            cairo_rectangle(self.cr, r.left as f64, r.top as f64, width as f64, height as f64);
+            cairo_rectangle(
+                self.cr,
+                r.left as f64,
+                r.top as f64,
+                width as f64,
+                height as f64,
+            );
         }
     }
 
@@ -345,7 +351,11 @@ impl Canvas {
 
     pub fn text(&self, text: &str, font: Font, rect: &Rect, color: Color) {
         let style = font.style();
-        self.lay_out(text, font, (!style.runs_on).then_some(rect.right - rect.left));
+        self.lay_out(
+            text,
+            font,
+            (!style.runs_on).then_some(rect.right - rect.left),
+        );
         let top = if style.middle {
             (rect.top + rect.bottom - self.size().1) / 2.0
         } else {
@@ -389,7 +399,13 @@ impl Canvas {
         self.lay_out(text, font, None);
         let (mut index, mut trailing) = (0, 0);
         unsafe {
-            pango_layout_xy_to_index(self.layout, (x * SCALE) as i32, 0, &mut index, &mut trailing);
+            pango_layout_xy_to_index(
+                self.layout,
+                (x * SCALE) as i32,
+                0,
+                &mut index,
+                &mut trailing,
+            );
         }
         // `trailing` counts the characters to step over when `x` is in the
         // far half of one.
@@ -419,7 +435,11 @@ mod tests {
         let c = Canvas::new().unwrap();
         // One, two, three and four bytes long.
         let text = "aé€😀z";
-        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        let ends: Vec<usize> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
         for &end in &ends {
             let x = c.measure(&text[..end], Font::Input);
             assert_eq!(c.hit(text, Font::Input, x + 0.5), Some(end));

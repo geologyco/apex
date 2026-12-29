@@ -47,8 +47,16 @@ fn command(program: &str, path: &str, args: &[String], window: Window, admin: bo
         Window::Keep => vec!["sh", "-c", r#""$@"; exec "${SHELL:-sh}""#, "sh"],
         _ => vec![],
     };
-    let admin: &[_] = if admin { &["pkexec", "--keep-cwd"] } else { &[] };
-    let options: &[_] = if program == "pwsh" { &["-NoProfile", "-File"] } else { &[] };
+    let admin: &[_] = if admin {
+        &["pkexec", "--keep-cwd"]
+    } else {
+        &[]
+    };
+    let options: &[_] = if program == "pwsh" {
+        &["-NoProfile", "-File"]
+    } else {
+        &[]
+    };
     let argv = before
         .into_iter()
         .chain(admin.iter().copied())
@@ -82,8 +90,14 @@ mod tests {
     fn arguments_stay_whole_and_out_of_the_shell() {
         let args = ["a b".to_string(), "$(rm x)".to_string()];
         let run = |window, admin| command("bash", "/s/my script.sh", &args, window, admin);
-        assert_eq!(run(Window::Hidden, false), ["bash", "/s/my script.sh", "a b", "$(rm x)"]);
-        assert_eq!(run(Window::Hidden, true)[..3], ["pkexec", "--keep-cwd", "bash"]);
+        assert_eq!(
+            run(Window::Hidden, false),
+            ["bash", "/s/my script.sh", "a b", "$(rm x)"]
+        );
+        assert_eq!(
+            run(Window::Hidden, true)[..3],
+            ["pkexec", "--keep-cwd", "bash"]
+        );
         // In a terminal, the shell that stays open gets them as arguments.
         let kept = run(Window::Keep, false);
         if !kept.is_empty() {

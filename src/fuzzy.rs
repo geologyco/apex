@@ -134,7 +134,10 @@ mod tests {
     fn prefix_beats_scattered() {
         let prefix = score_str("note", "Notepad").unwrap();
         let scattered = score_str("note", "OneNote").unwrap();
-        assert!(prefix > scattered, "prefix {prefix} vs scattered {scattered}");
+        assert!(
+            prefix > scattered,
+            "prefix {prefix} vs scattered {scattered}"
+        );
     }
 
     #[test]

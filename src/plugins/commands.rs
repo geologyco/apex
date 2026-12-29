@@ -48,8 +48,8 @@ impl Command {
 
     fn score(&self, query: &[char]) -> Option<i32> {
         let direct = fuzzy::score(query, &self.folded, &self.bonus);
-        let alt = fuzzy::score(query, &self.alt_folded, &self.alt_bonus)
-            .map(|s| s - KEYWORD_PENALTY);
+        let alt =
+            fuzzy::score(query, &self.alt_folded, &self.alt_bonus).map(|s| s - KEYWORD_PENALTY);
         match (direct, alt) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -64,9 +64,21 @@ fn all() -> Vec<Command> {
         Command::new("reload", "Apex: Reload", "refresh rescan reindex"),
         Command::new("restart", "Apex: Restart", "relaunch"),
         Command::new("quit", "Apex: Quit", "exit close kill"),
-        Command::new("config", "Apex: Open Config", "settings toml preferences edit"),
-        Command::new("config_folder", "Apex: Open Config Folder", "directory appdata"),
-        Command::new("tray", "Apex: Toggle Tray Icon", "systray notification area"),
+        Command::new(
+            "config",
+            "Apex: Open Config",
+            "settings toml preferences edit",
+        ),
+        Command::new(
+            "config_folder",
+            "Apex: Open Config Folder",
+            "directory appdata",
+        ),
+        Command::new(
+            "tray",
+            "Apex: Toggle Tray Icon",
+            "systray notification area",
+        ),
         Command::new(
             "startup",
             "Apex: Toggle Start at Login",
@@ -130,7 +142,11 @@ impl Commands {
     fn item(&self, c: &Command, score: i32) -> ResultItem {
         ResultItem {
             plugin: ID,
-            title: c.label.strip_prefix("Apex: ").unwrap_or(c.label).to_string(),
+            title: c
+                .label
+                .strip_prefix("Apex: ")
+                .unwrap_or(c.label)
+                .to_string(),
             badge: None,
             category: "Apex".to_string(),
             subtitle: "Command".to_string(),
@@ -309,10 +325,7 @@ mod tests {
         // "startup" shares no subsequence with "Toggle Start at Login".
         assert_eq!(find("startup").first().map(String::as_str), Some("startup"));
         assert_eq!(find("exit").first().map(String::as_str), Some("quit"));
-        assert_eq!(
-            find("settings").first().map(String::as_str),
-            Some("config")
-        );
+        assert_eq!(find("settings").first().map(String::as_str), Some("config"));
         assert_eq!(
             find("frecency").first().map(String::as_str),
             Some("clear_history")
