@@ -184,8 +184,8 @@ pub struct Canvas {
     fonts: Vec<*mut FontDesc>,
     /// The icons that have been drawn, at the size they are drawn at: scaling
     /// one takes ten times as long as copying it. By the address of the icon,
-    /// which being here keeps from being reused.
-    icons: HashMap<*const Icon, (Arc<Icon>, Vec<u8>)>,
+    /// which being here keeps from being reused, and that size.
+    icons: HashMap<(*const Icon, i32), (Arc<Icon>, Vec<u8>)>,
     /// Multiplies the alpha of everything drawn.
     opacity: f32,
 }
@@ -392,7 +392,7 @@ impl Canvas {
         let (x, y) = (pixels(rect.left) as f64, pixels(rect.top) as f64);
         let (_, scaled) = self
             .icons
-            .entry(Arc::as_ptr(icon))
+            .entry((Arc::as_ptr(icon), side))
             .or_insert_with(|| (icon.clone(), scaled(icon, side)));
         unsafe {
             // Never written to, for all that Cairo asks for it to be.

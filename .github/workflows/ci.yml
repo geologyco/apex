@@ -44,14 +44,17 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Hold it to its time budget
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked --release -- --ignored --nocapture budget | tee budget.txt
           { echo '```text'; grep budget budget.txt | grep µs; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Take pictures of the scene
+        if: ${{ !cancelled() }}
         run: cargo test --locked -- --ignored pictures
       - name: Start it, summon it and use it
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked --release
           ${{ matrix.smoke }}
