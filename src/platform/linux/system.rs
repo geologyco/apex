@@ -36,7 +36,9 @@ fn lock() -> bool {
 fn log_out() -> bool {
     let set = |name| std::env::var_os(name).is_some();
     if set("HYPRLAND_INSTANCE_SIGNATURE") {
-        begin(&["hyprctl", "dispatch", "exit"])
+        // One with a config in Lua only knows the second.
+        let exit = "hyprctl dispatch exit || hyprctl dispatch 'hl.dsp.exit()'";
+        begin(&["sh", "-c", exit])
     } else if set("SWAYSOCK") {
         begin(&["swaymsg", "exit"])
     } else if set("NIRI_SOCKET") {

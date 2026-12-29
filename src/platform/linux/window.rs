@@ -13,7 +13,7 @@
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -39,6 +39,11 @@ use wayland_client::protocol::{
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
@@ -129,8 +134,12 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             let device = c.get_data_device(&seat, &qh, ());
             (c, device)
         }),
-        // Version 2 would tell of each text that is merely selected, too.
-        copies: globals.bind(&qh, 1..=1, ()).ok(),
+        // The first is the older one, but at version 1 it does not tell of each
+        // text that is merely selected. KDE only has the other.
+        copies: (
+            globals.bind(&qh, 1..=1, ()).ok(),
+            globals.bind(&qh, 1..=1, ()).ok(),
+        ),
         watch: None,
         seat,
         conn: conn.clone(),
@@ -248,8 +257,11 @@ struct Shell {
     clipboard: Option<(WlDataDeviceManager, WlDataDevice)>,
     /// What tells of everything that is copied, and does while some plugin
     /// wants to hear of it.
-    copies: Option<ZwlrDataControlManagerV1>,
-    watch: Option<ZwlrDataControlDeviceV1>,
+    copies: (
+        Option<ZwlrDataControlManagerV1>,
+        Option<ExtDataControlManagerV1>,
+    ),
+    watch: Option<Watch>,
     seat: WlSeat,
     /// The window, while it is there.
     view: Option<View>,
@@ -283,6 +295,12 @@ struct Shell {
     /// When the desktop's settings last changed, and whether it was dark.
     theme: Option<(Option<SystemTime>, bool)>,
     quit: Option<ShellCommand>,
+}
+
+/// Hears of everything that is copied, by the one protocol or the other.
+enum Watch {
+    Wlr(ZwlrDataControlDeviceV1),
+    Ext(ExtDataControlDeviceV1),
 }
 
 /// Text from the clipboard on its way here: whoever put it there sends it in
@@ -738,27 +756,32 @@ impl Shell {
 
     /// Hear of all that is copied, or no longer.
     fn watch_clipboard(&mut self) {
-        if self.app.watches_clipboard() {
-            let watch = |m: &ZwlrDataControlManagerV1| m.get_data_device(&self.seat, &self.qh, ());
-            self.watch = self
-                .watch
-                .take()
-                .or_else(|| self.copies.as_ref().map(watch));
-        } else if let Some(watch) = self.watch.take() {
-            watch.destroy();
-        }
+        let (seat, qh) = (&self.seat, &self.qh);
+        self.watch = match (self.watch.take(), &self.copies) {
+            (watch, _) if !self.app.watches_clipboard() => {
+                match watch {
+                    Some(Watch::Wlr(device)) => device.destroy(),
+                    Some(Watch::Ext(device)) => device.destroy(),
+                    None => {}
+                }
+                None
+            }
+            (None, (Some(m), _)) => Some(Watch::Wlr(m.get_data_device(seat, qh, ()))),
+            (None, (_, Some(m))) => Some(Watch::Ext(m.get_data_device(seat, qh, ()))),
+            (watch, _) => watch,
+        };
     }
 
     /// Something was copied: ask for it, if it is text and no secret.
-    fn copied(&mut self, offer: &ZwlrDataControlOfferV1) {
-        if first_of(&[SECRET], offer.data()).is_some() {
+    fn copied(&mut self, kinds: Option<&Kinds>, receive: impl FnOnce(String, BorrowedFd)) {
+        if first_of(&[SECRET], kinds).is_some() {
             return;
         }
-        let Some(kind) = first_of(&TEXT_TYPES, offer.data()) else {
+        let Some(kind) = first_of(&TEXT_TYPES, kinds) else {
             return;
         };
         if let Ok((pipe, writer)) = io::pipe() {
-            offer.receive(kind.to_string(), writer.as_fd());
+            receive(kind.to_string(), writer.as_fd());
             self.expect_text(pipe, false);
         }
     }
@@ -1128,45 +1151,61 @@ impl Dispatch<WlDataOffer, Kinds> for Shell {
     }
 }
 
-impl Dispatch<ZwlrDataControlDeviceV1, ()> for Shell {
-    fn event(
-        shell: &mut Self,
-        _: &ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
-                shell.copied(&offer);
-                offer.destroy();
+/// The two protocols that tell of what is copied differ only in their names.
+macro_rules! hear_of_copies {
+    ($device:ident in $devices:ident, $offer:ident in $offers:ident) => {
+        impl Dispatch<$device, ()> for Shell {
+            fn event(
+                shell: &mut Self,
+                _: &$device,
+                event: $devices::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $devices::Event::Selection { id: Some(offer) } => {
+                        shell.copied(offer.data(), |kind, to| offer.receive(kind, to));
+                        offer.destroy();
+                    }
+                    // Only selected, not copied.
+                    $devices::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+                    $devices::Event::Finished => shell.watch = None,
+                    _ => {}
+                }
             }
-            zwlr_data_control_device_v1::Event::Finished => shell.watch = None,
-            _ => {}
-        }
-    }
 
-    event_created_child!(Shell, ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, Mutex::default()),
-    ]);
+            event_created_child!(Shell, $device, [
+                $devices::EVT_DATA_OFFER_OPCODE => ($offer, Mutex::default()),
+            ]);
+        }
+
+        impl Dispatch<$offer, Kinds> for Shell {
+            fn event(
+                _: &mut Self,
+                _: &$offer,
+                event: $offers::Event,
+                kinds: &Kinds,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let $offers::Event::Offer { mime_type } = event {
+                    let mut kinds = kinds.lock().unwrap_or_else(|e| e.into_inner());
+                    kinds.push(mime_type);
+                }
+            }
+        }
+    };
 }
 
-impl Dispatch<ZwlrDataControlOfferV1, Kinds> for Shell {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlOfferV1,
-        event: zwlr_data_control_offer_v1::Event,
-        kinds: &Kinds,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            let mut kinds = kinds.lock().unwrap_or_else(|e| e.into_inner());
-            kinds.push(mime_type);
-        }
-    }
-}
+hear_of_copies!(
+    ZwlrDataControlDeviceV1 in zwlr_data_control_device_v1,
+    ZwlrDataControlOfferV1 in zwlr_data_control_offer_v1
+);
+hear_of_copies!(
+    ExtDataControlDeviceV1 in ext_data_control_device_v1,
+    ExtDataControlOfferV1 in ext_data_control_offer_v1
+);
 
 /// Text that was copied from here, which is asked for when it is pasted.
 impl Dispatch<WlDataSource, Arc<str>> for Shell {
@@ -1210,6 +1249,7 @@ delegate_noop!(Shell: ignore WlShmPool);
 delegate_noop!(Shell: ignore WlSurface);
 delegate_noop!(Shell: ignore WlDataDeviceManager);
 delegate_noop!(Shell: ignore ZwlrDataControlManagerV1);
+delegate_noop!(Shell: ignore ExtDataControlManagerV1);
 delegate_noop!(Shell: ignore ZwlrLayerShellV1);
 delegate_noop!(Shell: ignore WpFractionalScaleManagerV1);
 delegate_noop!(Shell: ignore WpViewporter);
