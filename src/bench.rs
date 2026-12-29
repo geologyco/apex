@@ -18,8 +18,11 @@ use crate::appindex::{self, AppIndex, IndexedApp};
 use crate::config::Config;
 use crate::editor::Edit;
 use crate::plugin::{Aliases, Icon, Plugin};
-use crate::plugins::{commands::Commands, quicklinks::Quicklinks, search::Search};
-use crate::scene::{Band, Placement, Renderer, WINDOW_WIDTH};
+use crate::plugins::{
+    calculator::Calculator, clipboard::Clipboard, commands::Commands, quicklinks::Quicklinks,
+    search::Search, system::System, windows::Windows,
+};
+use crate::scene::{Band, Look, Placement, Renderer, WINDOW_WIDTH};
 
 /// As many apps as asked for, named the way apps are, a quarter of them
 /// sharing one icon.
@@ -46,7 +49,8 @@ fn index(apps: usize) -> AppIndex {
     }
 }
 
-/// Apex with that many apps, twenty quicklinks and its own commands.
+/// Apex with that many apps, twenty quicklinks and every other plugin that
+/// does not read from this machine.
 fn app(apps: usize) -> App {
     let config: String = (0..20)
         .map(|i| {
@@ -57,10 +61,19 @@ fn app(apps: usize) -> App {
     let aliases = Aliases::new([("vsc".into(), "org.example.app-0.desktop".into())].into());
     let plugins: Vec<Box<dyn Plugin>> = vec![
         Box::new(Search::with_index(index(apps), aliases.clone())),
-        Box::new(Quicklinks::new(config.subtables("quicklinks"), aliases)),
-        Box::new(Commands::new()),
+        Box::new(Quicklinks::new(
+            config.subtables("quicklinks"),
+            aliases.clone(),
+        )),
+        Box::new(Windows::new(aliases.clone())),
+        Box::new(Clipboard::new(aliases.clone())),
+        Box::new(System::new(aliases)),
+        Box::<Calculator>::default(),
+        Box::<Commands>::default(),
     ];
-    App::new(plugins, &config)
+    let mut app = App::bare(&config);
+    app.plugins = plugins;
+    app
 }
 
 /// Run `work` until its times settle; the middle one, and the one that only
@@ -90,7 +103,7 @@ fn budget() {
 
     for (apps, budget) in [(300, 200), (1000, 500), (5000, 2500)] {
         let mut app = app(apps);
-        let mut keys = "visual studio|settings|term|vsc|zz|link 7|quit|"
+        let mut keys = "visual studio|settings|term|vsc|zz|link 7|quit|12 * (3 + 4) km in mi|"
             .encode_utf16()
             .cycle();
         let key = || match keys.next() {
@@ -110,8 +123,10 @@ fn budget() {
         dpi: 144.0,
         opacity: 1.0,
     };
+    let mut look = Look::default();
+    look.translucent = true;
     let renderer = || {
-        let mut renderer = Renderer::new(true, true, None).expect("a renderer");
+        let mut renderer = Renderer::new(&look).expect("a renderer");
         renderer.canvas.without_window(&place);
         renderer
     };

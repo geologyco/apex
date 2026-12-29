@@ -1,0 +1,78 @@
+
+[plugins]
+# One set to false is never made: it takes no memory and no time.
+search = true
+quicklinks = true
+scripts = true
+# Switch Windows: jump to one that is open, by its title or app.
+windows = true
+# Clipboard History: the texts copied last, to copy one again. It keeps what
+# other programs copy, so it is off until you ask for it. It is only in memory,
+# and leaves out what password managers mark as secret.
+clipboard = false
+# Lock, sleep, log out, restart, shut down, empty the trash.
+system = true
+# Sums, percentages, units and number bases, worked out as you type.
+calculator = true
+# Apex's own commands, such as "Apex: Reload" and "Apex: Settings".
+commands = true
+
+# Your own colours, for the dark look and the light one, as #rrggbb or, to say
+# how solid, #rrggbbaa. Those left out stay as they are:
+#
+#   [theme.dark]
+#   background = '#1a1b26'
+#   text = '#c0caf5'        # and the fainter texts, unless dim is set
+#   dim = '#565f89'
+#   highlight = '#7aa2f740' # behind the selected row
+#
+# The others are panel, border, badge, selection and scrollbar.
+
+# Quicklinks open a link, folder or program by name. Create and edit them from
+# inside apex with Ctrl+K, or here by hand:
+#
+#   [quicklinks.github]
+#   name = 'Search GitHub'
+#   link = 'https://github.com/search?q={argument name="query"}'
+#   open_with = 'firefox'   # optional; defaults to what the system opens it with
+#
+# An {argument} is filled in right in the search bar: select the quicklink and
+# press Tab, or type its alias and a space. Raycast's syntax works - name="...",
+# default="..." for an optional one, | raw to skip percent-encoding, up to three
+# per link - and so does a bare {query}.
+#
+# A link to a script runs it, from its own folder and with no window, passing
+# what follows its path as arguments. A path may start with ~ and use %NAME%
+# environment variables:
+#
+#   [quicklinks.backup]
+#   name = 'Back Up'
+#   link = '~/scripts/backup.sh'
+#   window = 'keep'         # optional: 'hidden' (default), 'keep' or 'close'
+#
+# Prefer 'single quotes': they keep a \ and the double quotes above as they are.
+
+# Extra folders of programs and scripts to list, read one level deep. Add one
+# with "Apex: Add Source Folder", or here:
+#
+#   [sources]
+#   1 = '~/Applications'
+
+# Folders of scripts, each script a command that runs by name, with no window.
+# With none listed apex looks in ~/dotfiles/<system>/scripts/apex, where
+# <system> is linux, macos or windows; listing any replaces that. A folder that
+# this machine does not have is skipped, so one list can serve several.
+#
+#   [scripts]
+#   1 = '~/scripts'
+#
+# A script with the line `apex: list` in a comment near its top is an extension.
+# It opens a list of what it prints, a row to a line: title, subtitle and value,
+# with a tab between them. Enter opens a value that is a link, and runs the
+# script again with any other as its argument.
+
+# Apex keeps these itself, for what you set with Ctrl+K:
+#
+#   [aliases]  a short name for something, that finds it first
+#   [pinned]   what is at the top of the list
+#   [hidden]   what is left out of it

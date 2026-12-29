@@ -19,20 +19,32 @@
 //! Explorer through its automation object instead ([`start`]), which also
 //! takes the folder to start in and how to show the window.
 
+use std::io::PipeReader;
+use std::os::windows::io::AsRawHandle;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows::Win32::Security::{
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation, TokenPrimary,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, IDispatch, IServiceProvider};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CreateProcessW, CreateProcessWithTokenW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
     CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
     SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteW,
     ShellWindows,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
-use windows::core::{BSTR, Interface, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL,
+};
+use windows::core::{BSTR, Interface, PCWSTR, PWSTR, w};
 
 /// How a started program's window appears.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,6 +210,114 @@ unsafe fn start_from_desktop(
     }
 }
 
+/// A program that is running for what it prints. Dropping this ends it.
+pub struct Reading(HANDLE);
+
+// A handle is good on any thread.
+unsafe impl Send for Reading {}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = TerminateProcess(self.0, 1);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Run `program` unseen in `dir`, at the user's own integrity, for what it
+/// prints. Without a desktop to take the user's rights from it runs with
+/// apex's, as [`start`] does.
+pub fn read(program: &str, args: &str, dir: &str) -> Option<(PipeReader, Reading)> {
+    let (printed, out) = std::io::pipe().ok()?;
+    let nothing = std::fs::File::open("NUL").ok()?;
+    let mut line = wide(&format!("\"{program}\" {args}"));
+    let line = PWSTR(line.as_mut_ptr());
+    let dir = wide(dir);
+    let dir = PCWSTR(dir.as_ptr());
+    let mut started = PROCESS_INFORMATION::default();
+    unsafe {
+        let (out, nothing) = (HANDLE(out.as_raw_handle()), HANDLE(nothing.as_raw_handle()));
+        for handle in [out, nothing] {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT).ok()?;
+        }
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: nothing,
+            hStdOutput: out,
+            hStdError: nothing,
+            ..Default::default()
+        };
+        let user = is_elevated().then(|| desktop_token()).and_then(Result::ok);
+        let done = match user {
+            Some(user) => {
+                let done = CreateProcessWithTokenW(
+                    user,
+                    CREATE_PROCESS_LOGON_FLAGS(0),
+                    None,
+                    Some(line),
+                    CREATE_NO_WINDOW,
+                    None,
+                    dir,
+                    &startup,
+                    &mut started,
+                );
+                let _ = CloseHandle(user);
+                done
+            }
+            None => CreateProcessW(
+                None,
+                Some(line),
+                None,
+                None,
+                true,
+                CREATE_NO_WINDOW,
+                None,
+                dir,
+                &startup,
+                &mut started,
+            ),
+        };
+        if let Err(e) = done {
+            crate::dlog!("launch: could not run {program}: {e}");
+            return None;
+        }
+        let _ = CloseHandle(started.hThread);
+    }
+    Some((printed, Reading(started.hProcess)))
+}
+
+/// The rights of the signed-in user, as the desktop's Explorer has them.
+unsafe fn desktop_token() -> windows::core::Result<HANDLE> {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
+        let explorer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(explorer, TOKEN_DUPLICATE, &mut token);
+        let _ = CloseHandle(explorer);
+        opened?;
+        let access = TOKEN_QUERY
+            | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        let mut own = HANDLE::default();
+        let copied = DuplicateTokenEx(
+            token,
+            access,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut own,
+        );
+        let _ = CloseHandle(token);
+        copied?;
+        Ok(own)
+    }
+}
+
 fn execute(verb: PCWSTR, file: &str, args: &str, dir: &str, show: Show) -> bool {
     let file_w = wide(file);
     let args_w = wide(args);
@@ -233,14 +353,9 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible,
-    };
-    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    use windows::core::BOOL;
 
     /// Visible top-level windows, by handle.
     fn visible_windows() -> Vec<isize> {

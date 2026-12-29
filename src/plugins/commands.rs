@@ -12,137 +12,96 @@
 use std::sync::Arc;
 
 use crate::config;
-use crate::fuzzy::{Query, Target};
+use crate::fuzzy::Query;
 use crate::icon;
-use crate::plugin::{Action, ActionResult, FormField, Icon, Plugin, ResultItem, ShellCommand};
+use crate::plugin::ShellCommand;
+use crate::plugin::{Action, ActionResult, Aliases, FormField, Icon, Plugin, ResultItem};
+
+use super::rows::{Row, Rows};
 
 pub const ID: &str = "commands";
 
-/// How much a keyword-only hit is docked, so a command whose *label* matches
-/// always outranks one that only matched a hidden synonym.
-const KEYWORD_PENALTY: i32 = 12;
-
-struct Command {
-    id: &'static str,
-    /// The label without its prefix, as it is shown.
-    title: Arc<str>,
-    matched: Target,
-    /// Label plus hidden synonyms, matched separately so that scoring the
-    /// label is unaffected by however many keywords a command carries.
-    synonyms: Target,
-}
-
-impl Command {
-    fn new(id: &'static str, label: &'static str, keywords: &str) -> Self {
-        Self {
-            id,
-            title: label.strip_prefix("Apex: ").unwrap_or(label).into(),
-            matched: Target::new(label),
-            synonyms: Target::new(&format!("{label} {keywords}")),
-        }
-    }
-
-    fn score(&self, query: &Query) -> Option<i32> {
-        let direct = self.matched.score(query);
-        let synonym = self.synonyms.score(query).map(|s| s - KEYWORD_PENALTY);
-        // `None` is less than any score.
-        direct.max(synonym)
-    }
-}
-
 /// Hidden keywords exist because the obvious search term is often not in the
 /// label: "startup" appears nowhere in "Toggle Start at Login".
-fn all() -> Vec<Command> {
+fn all(icon: Option<Arc<Icon>>) -> Vec<Row> {
+    let command = |id, label, keywords| Row::new(id, label, keywords, icon.clone());
     let mut all = vec![
-        Command::new("reload", "Apex: Reload", "refresh rescan reindex"),
-        Command::new("restart", "Apex: Restart", "relaunch"),
-        Command::new("quit", "Apex: Quit", "exit close kill"),
-        Command::new(
+        command("reload", "Apex: Reload", "refresh rescan reindex"),
+        command("restart", "Apex: Restart", "relaunch"),
+        command("quit", "Apex: Quit", "exit close kill"),
+        command(
             "config",
             "Apex: Open Config",
             "settings toml preferences edit",
         ),
-        Command::new(
+        command(
             "config_folder",
             "Apex: Open Config Folder",
             "directory appdata",
         ),
-        Command::new(
+        command(
             "tray",
             "Apex: Toggle Tray Icon",
             "systray notification area",
         ),
-        Command::new(
+        command(
             "startup",
             "Apex: Toggle Start at Login",
             "startup autostart boot signin",
         ),
-        Command::new(
+        command(
             "add_source",
             "Apex: Add Source Folder",
             "index scan portable tools directory",
         ),
-        Command::new(
+        command(
             "sources",
             "Apex: Manage Source Folders",
             "remove delete indexed directory folders",
         ),
-        Command::new(
+        command(
             "hidden",
             "Apex: Manage Hidden Entries",
             "unhide restore show excluded",
         ),
-        Command::new(
+        command(
             "manage",
             "Apex: Sources & Commands",
             "extensions plugins manage enable disable toggle on off catalogue",
         ),
-        Command::new(
+        command(
+            "settings",
+            "Apex: Settings",
+            "preferences options configure theme appearance plugins",
+        ),
+        command(
             "clear_history",
             "Apex: Clear Launch History",
             "frecency reset forget ranking",
         ),
     ];
-    // Only Windows has a tray.
-    all.retain(|c| cfg!(windows) || c.id != "tray");
+    all.retain(|c| crate::platform::HAS_TRAY || c.id != "tray");
     all
 }
 
-pub struct Commands {
-    commands: Vec<Command>,
-    icon: Option<Arc<Icon>>,
-}
+pub struct Commands(Rows);
 
 impl Default for Commands {
     fn default() -> Self {
-        Self::new()
+        Self::with_icon(icon::app().map(Arc::new))
     }
 }
 
 impl Commands {
-    pub fn new() -> Self {
-        Self {
-            commands: all(),
-            icon: icon::app().map(Arc::new),
-        }
-    }
-}
-
-impl Commands {
-    /// The row for a command. Titles read "Apex: Reload"; show "Reload" with
-    /// "Apex" as the category, the way Raycast lists an extension's
-    /// commands. Search still matches the full label.
-    fn item(&self, c: &Command, score: i32) -> ResultItem {
-        ResultItem {
+    fn with_icon(icon: Option<Arc<Icon>>) -> Self {
+        Self(Rows {
             plugin: ID,
-            title: c.title.clone(),
-            badge: None,
-            category: "Apex".into(),
-            subtitle: "Command".into(),
-            payload: c.id.into(),
-            score,
-            icon: self.icon.clone(),
-        }
+            category: "Apex",
+            rows: all(icon),
+            // They take none: their ids are too plain to be told from those
+            // of quicklinks.
+            aliases: Aliases::default(),
+        })
     }
 }
 
@@ -152,11 +111,7 @@ impl Plugin for Commands {
     }
 
     fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
-        for c in &self.commands {
-            if let Some(score) = c.score(q) {
-                out.push(self.item(c, score));
-            }
-        }
+        self.0.query(q, out);
     }
 
     // Commands stay out of the default list (no `browse`), but the sources
@@ -164,19 +119,15 @@ impl Plugin for Commands {
     // the Hidden and Sources views themselves, which are the way back and
     // are never toggleable.
     fn catalogue(&mut self, out: &mut Vec<ResultItem>) {
-        for c in &self.commands {
-            if !matches!(c.id, "manage" | "hidden") {
-                out.push(self.item(c, 0));
-            }
-        }
+        self.0.browse(usize::MAX, out);
+        out.retain(|i| !matches!(&*i.payload, "manage" | "hidden"));
     }
 
     // So a command that has been hidden shows up in the Hidden view and can
     // be restored. Commands never reach launch history (nothing they do
     // returns `Close`), so this does not put them into Suggestions.
     fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
-        let c = self.commands.iter().find(|c| c.id == payload)?;
-        Some(self.item(c, 0))
+        self.0.item_for(payload)
     }
 
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
@@ -189,6 +140,7 @@ impl Plugin for Commands {
             "hidden" => ActionResult::Shell(ShellCommand::ShowHidden),
             "sources" => ActionResult::Shell(ShellCommand::ShowSources),
             "manage" => ActionResult::Shell(ShellCommand::ShowManage),
+            "settings" => ActionResult::Shell(ShellCommand::ShowSettings),
             "add_source" => source_form("Add Source Folder", ""),
             "config" => {
                 open_config(false);
@@ -206,6 +158,10 @@ impl Plugin for Commands {
             }
             _ => ActionResult::Done,
         }
+    }
+
+    fn verb(&self, _item: &ResultItem) -> &'static str {
+        "Run"
     }
 
     fn actions(&self, _item: &ResultItem) -> Vec<Action> {
@@ -277,7 +233,8 @@ fn open_config(folder: bool) {
 /// starts apex matches the file without waiting for a restart.
 fn toggle_startup() {
     let enabled = config::Config::load().start_on_startup();
-    config::set_general_flag_file("start_on_startup", !enabled);
+    let value = if enabled { "false" } else { "true" };
+    config::set_value_file("general", "start_on_startup", value);
     crate::setup::ensure(&config::Config::load());
 }
 
@@ -286,10 +243,7 @@ mod tests {
     use super::*;
 
     fn commands() -> Commands {
-        Commands {
-            commands: all(),
-            icon: None,
-        }
+        Commands::with_icon(None)
     }
 
     /// Payloads best-first. Mirrors what `App::refresh_results` does with a
@@ -305,7 +259,7 @@ mod tests {
 
     #[test]
     fn the_prefix_lists_every_command() {
-        assert_eq!(find("apex").len(), all().len());
+        assert_eq!(find("apex").len(), all(None).len());
     }
 
     #[test]
@@ -313,7 +267,7 @@ mod tests {
         // "startup" shares no subsequence with "Toggle Start at Login".
         assert_eq!(find("startup").first().map(String::as_str), Some("startup"));
         assert_eq!(find("exit").first().map(String::as_str), Some("quit"));
-        assert_eq!(find("settings").first().map(String::as_str), Some("config"));
+        assert_eq!(find("toml").first().map(String::as_str), Some("config"));
         assert_eq!(
             find("frecency").first().map(String::as_str),
             Some("clear_history")
@@ -336,6 +290,7 @@ mod tests {
             ("quit", "quit"),
             ("tray", "tray"),
             ("startup", "startup"),
+            ("settings", "settings"),
             ("clear history", "clear_history"),
         ] {
             if id == "tray" && cfg!(not(windows)) {
@@ -464,6 +419,6 @@ mod tests {
         assert!(!ids.contains(&"manage"), "the way back is never toggleable");
         assert!(!ids.contains(&"hidden"));
         assert!(ids.contains(&"reload"));
-        assert_eq!(out.len(), all().len() - 2);
+        assert_eq!(out.len(), all(None).len() - 2);
     }
 }

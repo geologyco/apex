@@ -23,41 +23,14 @@ mod config;
 mod editor;
 mod frecency;
 mod fuzzy;
+mod glyphs;
 mod platform;
 mod plugin;
 mod plugins;
 mod scene;
 
 // Named here so that the rest reads `crate::launch`, whatever the system.
-use platform::{apps, canvas, icon, launch, script, setup, window};
-
-/// Construct the set of enabled plugins. Disabled plugins are never built,
-/// so they cost zero memory and zero startup time.
-fn plugins(config: &config::Config) -> Vec<Box<dyn plugin::Plugin>> {
-    let mut list: Vec<Box<dyn plugin::Plugin>> = Vec::new();
-    // One alias table for every plugin that offers aliases, so an alias
-    // moved between an app and a quicklink is consistent everywhere at once.
-    let aliases = plugin::Aliases::new(config.aliases_map());
-    if config.plugin_enabled(plugins::search::ID) {
-        list.push(Box::new(plugins::search::Search::new(aliases.clone())));
-    }
-    if config.plugin_enabled(plugins::quicklinks::ID) {
-        list.push(Box::new(plugins::quicklinks::Quicklinks::new(
-            config.subtables(plugins::quicklinks::ID),
-            aliases.clone(),
-        )));
-    }
-    if config.plugin_enabled(plugins::scripts::ID) {
-        list.push(Box::new(plugins::scripts::Scripts::new(
-            config.script_folders(),
-            aliases.clone(),
-        )));
-    }
-    if config.plugin_enabled(plugins::commands::ID) {
-        list.push(Box::new(plugins::commands::Commands::new()));
-    }
-    list
-}
+use platform::{apps, canvas, icon, launch, script, setup, switcher, system, window};
 
 fn main() {
     // The index helper is this same exe: it builds the application index,

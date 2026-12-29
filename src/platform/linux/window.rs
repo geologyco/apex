@@ -17,7 +17,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -53,6 +53,11 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, KeyboardInteractivity, ZwlrLayerSurfaceV1},
@@ -63,6 +68,7 @@ use crate::app::{App, Key, UiOutcome};
 use crate::canvas::Canvas;
 use crate::editor::Edit;
 use crate::plugin::ShellCommand;
+use crate::plugins::clipboard::MAX_TEXT;
 use crate::scene::{Band, Font, Placement, ROW_H, WINDOW_WIDTH};
 
 const CARET_BLINK: Duration = Duration::from_millis(530);
@@ -73,6 +79,11 @@ const FOCUS_GRACE: Duration = Duration::from_millis(120);
 const MAX_PASTE: usize = 4096;
 /// What text on the clipboard goes by, the best first.
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// What password managers offer beside a secret, for it not to be kept.
+const SECRET: &str = "x-kde-passwordManagerHint";
+
+/// The types that something on the clipboard comes in.
+type Kinds = Mutex<Vec<String>>;
 
 /// Written to, to have the loop look at the list again.
 static WAKE: OnceLock<PipeWriter> = OnceLock::new();
@@ -114,7 +125,7 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
     let seat: WlSeat = globals.bind(&qh, 5..=8, ())?;
     let clipboard = globals.bind(&qh, 1..=3, ()).ok();
     let mut shell = Shell {
-        app: App::new(crate::plugins(config), config),
+        app: App::new(config),
         compositor: globals.bind(&qh, 4..=6, ())?,
         shm: globals.bind(&qh, 1..=1, ())?,
         // From version 4 on, a window can have the keyboard like any other.
@@ -130,6 +141,10 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             let device = c.get_data_device(&seat, &qh, ());
             (c, device)
         }),
+        // Version 2 would tell of each text that is merely selected, too.
+        copies: globals.bind(&qh, 1..=1, ()).ok(),
+        watch: None,
+        seat,
         conn: conn.clone(),
         qh,
         view: None,
@@ -147,17 +162,15 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
         at: (0.0, 0.0),
         wheel: (0.0, 0),
         offer: None,
-        pasted: None,
+        arriving: Vec::new(),
         theme: None,
         quit: None,
     };
-    // Whether there is a blur behind the window is the compositor's affair,
-    // and it does not say; `backdrop` in the config decides.
-    shell.app.translucent = config.acrylic();
+    shell.read_config(config);
     if hidden {
         // Finding the fonts takes longer than all else in a summon, so it is
         // done before the first one.
-        let Ok(canvas) = Canvas::new();
+        let Ok(canvas) = Canvas::new(config.string("appearance", "font"));
         for font in Font::ALL {
             canvas.measure("Apex", font);
         }
@@ -183,19 +196,15 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             PollFd::new(&listener, PollFlags::IN),
             PollFd::new(&woken, PollFlags::IN),
         ];
-        fds.extend(
-            shell
-                .pasted
-                .iter()
-                .map(|p| PollFd::new(&p.0, PollFlags::IN)),
-        );
+        let texts = shell.arriving.iter();
+        fds.extend(texts.map(|a| PollFd::new(&a.pipe, PollFlags::IN)));
         if let Err(e) = poll(&mut fds, wait.as_ref())
             && e != rustix::io::Errno::INTR
         {
             return Err(e.into());
         }
-        let ready = |i: usize| fds.get(i).is_some_and(|fd| !fd.revents().is_empty());
-        let (events, summons, news, paste) = (ready(0), ready(1), ready(2), ready(3));
+        let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
+        let (events, summons, news) = (ready[0], ready[1], ready[2]);
         drop(fds);
 
         if events {
@@ -208,6 +217,10 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             }
         } else {
             drop(reading);
+        }
+        // From the last, as one that is all there goes.
+        for (i, _) in ready[3..].iter().enumerate().rev().filter(|(_, r)| **r) {
+            shell.read_text(i);
         }
         if news {
             let _ = woken.read(&mut [0; 64])?;
@@ -224,9 +237,6 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
                     None => shell.show(),
                 }
             }
-        }
-        if paste {
-            shell.read_paste();
         }
     }
     if shell.quit == Some(ShellCommand::Restart) {
@@ -249,6 +259,11 @@ struct Shell {
     scaling: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     cursors: Option<WpCursorShapeManagerV1>,
     clipboard: Option<(WlDataDeviceManager, WlDataDevice)>,
+    /// What tells of everything that is copied, and does while some plugin
+    /// wants to hear of it.
+    copies: Option<ZwlrDataControlManagerV1>,
+    watch: Option<ZwlrDataControlDeviceV1>,
+    seat: WlSeat,
     /// The window, while it is there.
     view: Option<View>,
 
@@ -277,11 +292,19 @@ struct Shell {
 
     /// What is on the clipboard.
     offer: Option<WlDataOffer>,
-    /// Text that is being pasted, as it comes in.
-    pasted: Option<(PipeReader, Vec<u8>)>,
+    arriving: Vec<Arriving>,
     /// When the desktop's settings last changed, and whether it was dark.
     theme: Option<(Option<SystemTime>, bool)>,
     quit: Option<ShellCommand>,
+}
+
+/// Text from the clipboard on its way here: whoever put it there sends it in
+/// its own time.
+struct Arriving {
+    pipe: PipeReader,
+    bytes: Vec<u8>,
+    /// Whether it is to be pasted. Otherwise it is what was just copied.
+    paste: bool,
 }
 
 /// The window on screen.
@@ -380,11 +403,24 @@ fn joined(a: Option<Band>, b: Band) -> Band {
 }
 
 impl Shell {
-    fn show(&mut self) {
-        self.app.dark = match self.app.forced_dark {
+    /// Take up what of the config is the window's.
+    fn read_config(&mut self, config: &crate::config::Config) {
+        // Whether there is a blur behind the window is the compositor's
+        // affair, and it does not say; `backdrop` in the config decides.
+        self.app.look.translucent = config.acrylic();
+        self.choose_theme();
+        self.watch_clipboard();
+    }
+
+    fn choose_theme(&mut self) {
+        self.app.look.dark = match self.app.forced_dark {
             Some(dark) => dark,
             None => self.desktop_is_dark(),
         };
+    }
+
+    fn show(&mut self) {
+        self.choose_theme();
         self.app.caret_visible = true;
         self.blink = Instant::now() + CARET_BLINK;
         self.app.summon = self.app.animate.then(Instant::now);
@@ -433,7 +469,7 @@ impl Shell {
         self.unfocused = None;
         self.repeat = None;
         self.compose = None;
-        self.pasted = None;
+        self.arriving.retain(|a| !a.paste);
         self.app.scrollbar_release();
         self.app.summon = None;
         // Fresh query next time the launcher opens.
@@ -590,6 +626,13 @@ impl Shell {
                 self.quit = Some(command);
             }
             UiOutcome::Copy(text) => self.copy(text),
+            UiOutcome::Take(text) => {
+                self.copy(text);
+                return self.hide();
+            }
+            UiOutcome::Shell(ShellCommand::Settings) => {
+                self.read_config(&crate::config::Config::load());
+            }
             UiOutcome::Paste => self.paste(),
             UiOutcome::Stay | UiOutcome::Shell(_) => {}
         }
@@ -692,53 +735,94 @@ impl Shell {
         let Some((manager, device)) = &self.clipboard else {
             return;
         };
-        let source = manager.create_data_source(&self.qh, text);
+        let source = manager.create_data_source(&self.qh, text.into());
         for kind in TEXT_TYPES {
             source.offer(kind.to_string());
         }
         device.set_selection(Some(&source), self.serial);
     }
 
-    /// Ask for the text on the clipboard, which whoever put it there sends
-    /// in its own time.
     fn paste(&mut self) {
         let Some(offer) = &self.offer else { return };
-        let Some(kinds) = offer.data::<Mutex<Vec<String>>>() else {
+        let Some(kind) = first_of(&TEXT_TYPES, offer.data()) else {
             return;
         };
-        let kinds = kinds.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(kind) = TEXT_TYPES.iter().find(|t| kinds.iter().any(|k| k == *t)) else {
-            return;
-        };
-        if let Ok((reader, writer)) = io::pipe() {
+        if let Ok((pipe, writer)) = io::pipe() {
             offer.receive(kind.to_string(), writer.as_fd());
-            self.pasted = Some((reader, Vec::new()));
+            self.expect_text(pipe, true);
         }
     }
 
-    /// Take in what has arrived of it, and insert it once that is all.
-    fn read_paste(&mut self) {
-        let Some((pipe, bytes)) = &mut self.pasted else {
+    /// Hear of all that is copied, or no longer.
+    fn watch_clipboard(&mut self) {
+        if self.app.watches_clipboard() {
+            let watch = |m: &ZwlrDataControlManagerV1| m.get_data_device(&self.seat, &self.qh, ());
+            self.watch = self
+                .watch
+                .take()
+                .or_else(|| self.copies.as_ref().map(watch));
+        } else if let Some(watch) = self.watch.take() {
+            watch.destroy();
+        }
+    }
+
+    /// Something was copied: ask for it, if it is text and no secret.
+    fn copied(&mut self, offer: &ZwlrDataControlOfferV1) {
+        if first_of(&[SECRET], offer.data()).is_some() {
+            return;
+        }
+        let Some(kind) = first_of(&TEXT_TYPES, offer.data()) else {
             return;
         };
+        if let Ok((pipe, writer)) = io::pipe() {
+            offer.receive(kind.to_string(), writer.as_fd());
+            self.expect_text(pipe, false);
+        }
+    }
+
+    /// Only the last of its kind counts.
+    fn expect_text(&mut self, pipe: PipeReader, paste: bool) {
+        self.arriving.retain(|a| a.paste != paste);
+        self.arriving.push(Arriving {
+            pipe,
+            bytes: Vec::new(),
+            paste,
+        });
+    }
+
+    /// Take in what has arrived of a text, and use it once that is all.
+    fn read_text(&mut self, index: usize) {
+        let Arriving { pipe, bytes, paste } = &mut self.arriving[index];
+        let most = if *paste { MAX_PASTE * 4 } else { MAX_TEXT };
         let mut chunk = [0; 4096];
-        if bytes.len() < MAX_PASTE * 4
+        if bytes.len() <= most
             && let Ok(n @ 1..) = pipe.read(&mut chunk)
         {
             bytes.extend_from_slice(&chunk[..n]);
             return;
         }
+        let Arriving { bytes, paste, .. } = self.arriving.remove(index);
+        let text = String::from_utf8_lossy(&bytes);
+        if !paste {
+            return self.app.copied(&text);
+        }
         // Control characters go rather than turn into spaces: the common case
         // is a link copied with a line break after it.
-        let text: String = String::from_utf8_lossy(bytes)
+        let text: String = text
             .chars()
             .take(MAX_PASTE)
             .filter(|c| !c.is_control())
             .collect();
-        self.pasted = None;
         self.app.edit(Edit::Text(&text));
         self.settle(UiOutcome::Stay);
     }
+}
+
+/// The first of these types that something on the clipboard comes in.
+fn first_of(types: &[&'static str], offered: Option<&Kinds>) -> Option<&'static str> {
+    let offered = offered?.lock().unwrap_or_else(|e| e.into_inner());
+    let is_offered = |kind: &&&str| offered.iter().any(|k| k == **kind);
+    types.iter().find(is_offered).copied()
 }
 
 // ---- events ---------------------------------------------------------------
@@ -1045,13 +1129,12 @@ impl Dispatch<WlDataDevice, ()> for Shell {
     ]);
 }
 
-/// The types something on the clipboard comes in.
-impl Dispatch<WlDataOffer, Mutex<Vec<String>>> for Shell {
+impl Dispatch<WlDataOffer, Kinds> for Shell {
     fn event(
         _: &mut Self,
         _: &WlDataOffer,
         event: wl_data_offer::Event,
-        kinds: &Mutex<Vec<String>>,
+        kinds: &Kinds,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1062,19 +1145,62 @@ impl Dispatch<WlDataOffer, Mutex<Vec<String>>> for Shell {
     }
 }
 
-/// Text that was copied from here, which is asked for when it is pasted.
-impl Dispatch<WlDataSource, String> for Shell {
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for Shell {
     fn event(
-        _: &mut Self,
-        source: &WlDataSource,
-        event: wl_data_source::Event,
-        text: &String,
+        shell: &mut Self,
+        _: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
+            zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
+                shell.copied(&offer);
+                offer.destroy();
+            }
+            zwlr_data_control_device_v1::Event::Finished => shell.watch = None,
+            _ => {}
+        }
+    }
+
+    event_created_child!(Shell, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, Mutex::default()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, Kinds> for Shell {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        kinds: &Kinds,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            let mut kinds = kinds.lock().unwrap_or_else(|e| e.into_inner());
+            kinds.push(mime_type);
+        }
+    }
+}
+
+/// Text that was copied from here, which is asked for when it is pasted.
+impl Dispatch<WlDataSource, Arc<str>> for Shell {
+    fn event(
+        _: &mut Self,
+        source: &WlDataSource,
+        event: wl_data_source::Event,
+        text: &Arc<str>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            // On the side: a pipe holds only so much, and whoever reads it may
+            // be slow, or be apex itself, which has to get back to reading.
             wl_data_source::Event::Send { fd, .. } => {
-                let _ = File::from(fd).write_all(text.as_bytes());
+                let text = text.clone();
+                std::thread::spawn(move || File::from(fd).write_all(text.as_bytes()));
             }
             // Something else was copied since.
             wl_data_source::Event::Cancelled => source.destroy(),
@@ -1100,6 +1226,7 @@ delegate_noop!(Shell: ignore WlShm);
 delegate_noop!(Shell: ignore WlShmPool);
 delegate_noop!(Shell: ignore WlSurface);
 delegate_noop!(Shell: ignore WlDataDeviceManager);
+delegate_noop!(Shell: ignore ZwlrDataControlManagerV1);
 delegate_noop!(Shell: ignore ZwlrLayerShellV1);
 delegate_noop!(Shell: ignore WpFractionalScaleManagerV1);
 delegate_noop!(Shell: ignore WpViewporter);

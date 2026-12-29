@@ -2,7 +2,6 @@ use super::*;
 use crate::app::{App, Key};
 use crate::config::Config;
 use crate::editor::Edit;
-use crate::plugin::Plugin;
 
 /// Apex with its own commands and two quicklinks, one of them taking an
 /// argument.
@@ -15,13 +14,19 @@ fn app() -> App {
         config.subtables("quicklinks"),
         crate::plugin::Aliases::new([("d".into(), "docs".into())].into()),
     );
-    let plugins: Vec<Box<dyn Plugin>> = vec![
+    let mut app = App::bare(&config);
+    app.plugins = vec![
         Box::new(links),
-        Box::new(crate::plugins::commands::Commands::new()),
+        Box::<crate::plugins::commands::Commands>::default(),
     ];
-    let mut app = App::new(plugins, &config);
     app.refresh_on_show();
     app
+}
+
+fn look(translucent: bool, dark: bool) -> Look {
+    let mut look = Look::default();
+    (look.translucent, look.dark) = (translucent, dark);
+    look
 }
 
 fn place(app: &App, dpi: f32) -> Placement {
@@ -35,7 +40,7 @@ fn place(app: &App, dpi: f32) -> Placement {
 }
 
 fn renderer(place: &Placement) -> Renderer {
-    let mut renderer = Renderer::new(true, true, None).expect("a renderer");
+    let mut renderer = Renderer::new(&look(true, true)).expect("a renderer");
     renderer.canvas.without_window(place);
     renderer
 }
@@ -82,7 +87,7 @@ fn the_window_is_see_through_only_when_there_is_a_blur_behind_it() {
     let place = place(&app, 96.0);
     // Of a pixel in the empty part of the search bar.
     let alpha = |translucent| {
-        let mut r = Renderer::new(translucent, true, None).expect("a renderer");
+        let mut r = Renderer::new(&look(translucent, true)).expect("a renderer");
         r.canvas.without_window(&place);
         r.draw(&app.frame(), &place, Band::ALL);
         r.canvas.drawn()[((10 * place.width + 400) * 4 + 3) as usize]
@@ -113,7 +118,7 @@ fn pictures() {
     let place = place(&app, 192.0);
     let shoot = |app: &App, name: &str| {
         for dark in [true, false] {
-            let mut r = Renderer::new(true, dark, None).expect("a renderer");
+            let mut r = Renderer::new(&look(true, dark)).expect("a renderer");
             r.canvas.without_window(&place);
             r.draw(&app.frame(), &place, Band::ALL);
             let theme = if dark { "dark" } else { "light" };

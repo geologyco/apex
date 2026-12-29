@@ -9,16 +9,19 @@ mod keys;
 mod list;
 mod panel;
 mod pointer;
+mod settings;
 #[cfg(test)]
 mod tests;
 
+use crate::config::Config;
 use crate::config::{same_path, source_dir};
 use crate::editor::{Edit, FormEntry, Motion, TextField};
 use crate::frecency::{self, Frecency};
 use crate::plugin::{
-    Action, ActionResult, Argument, FormField, Plugin, ResultItem, ShellCommand, Stock,
+    Action, ActionResult, Aliases, Argument, FormField, NO_RESULTS, Note, Plugin, ResultItem,
+    ShellCommand, Stock,
 };
-use crate::scene::{Band, Frame, InputHit, PanelHit, PanelView, Renderer};
+use crate::scene::{Band, Frame, InputHit, Look, PanelHit, PanelView, Renderer};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -34,18 +37,27 @@ const MAX_SUGGESTIONS: usize = 5;
 
 const SUGGESTIONS: &str = "Suggestions";
 const COMMANDS: &str = "Commands";
+const PINNED_TITLE: &str = "Pinned";
 
 /// Config section holding hidden `plugin/payload` keys.
 const HIDDEN: &str = "hidden";
+
+/// The same for entries pinned to the top of the default list, in order.
+const PINNED: &str = "pinned";
 
 // Shell-level action ids. Double underscores keep them clear of the plain
 // identifiers plugins use.
 const ACTION_HIDE: &str = "__hide";
 const ACTION_UNHIDE: &str = "__unhide";
 const ACTION_REMOVE_SOURCE: &str = "__remove_source";
-const ACTION_TOGGLE: &str = "__toggle";
+/// The same as pressing Enter on the row, where no plugin has a name for it.
+const ACTION_ENTER: &str = "__enter";
 const ACTION_SOURCE_OFF: &str = "__source_off";
 const ACTION_SOURCE_ON: &str = "__source_on";
+const ACTION_SET_ALIAS: &str = "__set_alias";
+const ACTION_REMOVE_ALIAS: &str = "__remove_alias";
+const ACTION_PIN: &str = "__pin";
+const ACTION_UNPIN: &str = "__unpin";
 
 /// Length of the summon animation. Short enough that typing straight
 /// after the hotkey never feels held up - input is live from frame one.
@@ -118,6 +130,10 @@ fn source_name(id: &str) -> Cow<'static, str> {
         "commands" => "Apex Commands".into(),
         "quicklinks" => "Quicklinks".into(),
         "scripts" => "Scripts".into(),
+        "system" => "System Commands".into(),
+        "windows" => "Window Switcher".into(),
+        "clipboard" => "Clipboard History".into(),
+        "calculator" => "Calculator".into(),
         other => other.to_string().into(),
     }
 }
@@ -145,7 +161,7 @@ fn folder_name(path: &str) -> String {
 }
 
 /// Which catalogue the result list is showing.
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone)]
 pub enum Listing {
     Normal,
     /// Hidden entries only, so they can be restored.
@@ -154,6 +170,15 @@ pub enum Listing {
     Sources,
     /// Every source and its items, each with an on/off state.
     Manage,
+    /// Apex's settings, each with its value.
+    Settings,
+    /// A plugin's own list: the one that its item `payload` opens (see
+    /// [`Plugin::has_view`]).
+    View {
+        plugin: &'static str,
+        payload: Arc<str>,
+        title: Arc<str>,
+    },
 }
 
 pub enum Mode {
@@ -219,6 +244,8 @@ pub enum UiOutcome {
     Shell(ShellCommand),
     /// Put this on the clipboard.
     Copy(String),
+    /// Put this on the clipboard, and hide: it is what apex was opened for.
+    Take(String),
     /// Insert the clipboard's text, as an [`Edit::Text`].
     Paste,
 }
@@ -228,20 +255,13 @@ pub struct App {
     /// Present only while the window is visible; dropped on hide so the
     /// process returns to baseline memory. Recreated lazily (~1ms) on show.
     pub renderer: Option<Renderer>,
-    /// Whether the desktop compositor is blurring what is behind the
-    /// window, in which case the background is painted as a tint rather
-    /// than solid.
-    pub translucent: bool,
+    /// Its colours and font. The window sets `translucent` and `dark` in it.
+    pub look: Look,
     /// Play the short fade-in when summoned.
     pub animate: bool,
     /// `[appearance] theme` pinned to dark (`Some(true)`) or light; `None`
     /// follows Windows' setting for apps, re-read on every show.
     pub forced_dark: Option<bool>,
-    /// Palette in use for the current show.
-    pub dark: bool,
-    /// `[appearance] opacity` override for the tint strength over the blur,
-    /// if the user set one; otherwise the palette's own value is used.
-    pub tint: Option<f32>,
     /// When the current summon animation started, until it has finished.
     pub summon: Option<std::time::Instant>,
     /// DPI of the monitor the window was summoned on. Everything is laid
@@ -260,6 +280,8 @@ pub struct App {
     /// Per row, whether it is turned off (sources view only; empty
     /// elsewhere). Drawn faded.
     pub dimmed: Vec<bool>,
+    /// What to say when there are no rows.
+    note: Note,
     /// List scroll offset in DIPs.
     pub scroll: f32,
     /// A scrollbar-thumb drag in progress: the pointer's offset from the
@@ -274,6 +296,10 @@ pub struct App {
     /// Filtered out of every listing, here rather than per-plugin so one
     /// action covers them all.
     hidden: Hidden,
+    /// `plugin/payload` keys of the entries pinned to the top.
+    pinned: Vec<String>,
+    /// The `[aliases]` table, which every plugin with aliases ranks by.
+    aliases: Aliases,
     listing: Listing,
     folder_icon: Option<Arc<crate::plugin::Icon>>,
     /// Launch history, applied across all plugins. Lives here rather than in
@@ -283,30 +309,39 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(plugins: Vec<Box<dyn Plugin>>, config: &crate::config::Config) -> Self {
+    /// Apex as the config has it.
+    pub fn new(config: &Config) -> Self {
+        let mut app = Self::bare(config);
+        app.read_plugins(config);
+        app
+    }
+
+    /// Apex without its plugins, which the tests put their own in place of.
+    pub fn bare(config: &Config) -> Self {
         let mut app = Self {
             mode: Mode::Search,
             renderer: None,
-            translucent: false,
+            look: Look::default(),
             animate: false,
             forced_dark: None,
-            dark: true,
-            tint: None,
             summon: None,
             dpi: 96.0,
             query: TextField::default(),
             args: ArgInput::default(),
             caret_visible: true,
-            plugins,
+            plugins: Vec::new(),
             results: Vec::new(),
             selected: 0,
             sections: Vec::new(),
             dimmed: Vec::new(),
+            note: NO_RESULTS,
             scroll: 0.0,
             scroll_drag: None,
             pointer: None,
             actions_return: None,
             hidden: Hidden::new(config.list_values(HIDDEN)),
+            pinned: config.list_values(PINNED),
+            aliases: Aliases::new(config.aliases_map()),
             listing: Listing::Normal,
             folder_icon: None,
             frecency: Frecency::load(),
@@ -315,9 +350,24 @@ impl App {
         app
     }
 
-    /// Take in `[appearance]`, but for the backdrop, which is the window's to
-    /// set up. Another theme shows from the next summon on.
-    fn read_appearance(&mut self, config: &crate::config::Config) {
+    /// Have the plugins that are on in the config. Those that were on before
+    /// stay as they are.
+    fn read_plugins(&mut self, config: &Config) {
+        let mut old = std::mem::take(&mut self.plugins);
+        for (id, build) in crate::plugins::ALL {
+            if config.plugin_enabled(id) {
+                let at = old.iter().position(|p| p.id() == id);
+                self.plugins.push(match at {
+                    Some(i) => old.swap_remove(i),
+                    None => build(config, &self.aliases),
+                });
+            }
+        }
+    }
+
+    /// Take in `[appearance]` and `[theme.*]`, but for the backdrop, which is
+    /// the window's to set up.
+    fn read_appearance(&mut self, config: &Config) {
         // Off by default: an instant, snappy show reads as faster than any
         // open animation, however short. Opt in with the config key.
         self.animate = config.flag("appearance", "animation", false);
@@ -326,7 +376,7 @@ impl App {
             Some(t) if t.eq_ignore_ascii_case("light") => Some(false),
             _ => None,
         };
-        self.tint = config.float("appearance", "opacity");
+        self.look.read(config);
         // It keeps the old ones; the next frame makes another.
         self.renderer = None;
     }
@@ -335,18 +385,23 @@ impl App {
     /// hidden set, since hand-edits to `[hidden]` count as config too - and
     /// return to the default list. Behind both `Apex: Reload` and the tray's
     /// Reload, so a config edit made to recover from an over-eager "Turn Off"
-    /// takes effect either way.
+    /// takes effect either way. What is the window's is left for it to do
+    /// (see [`ShellCommand::Settings`]).
     pub fn reload(&mut self) {
         self.mode = Mode::Search;
         // A quicklink's link may have changed, and with it what it asks for.
         self.args = ArgInput::default();
+        let config = Config::load();
+        self.aliases.reload(config.aliases_map());
         for p in &mut self.plugins {
             p.refresh();
         }
-        let config = crate::config::Config::load();
+        self.read_plugins(&config);
         self.read_appearance(&config);
+        crate::setup::ensure(&config);
         self.hidden = Hidden::new(config.list_values(HIDDEN));
-        self.listing = Listing::Normal;
+        self.pinned = config.list_values(PINNED);
+        self.leave_listing();
         // Clear back to the default list: the reload is otherwise invisible,
         // since the query still matches the command row.
         self.query.clear();
@@ -360,6 +415,9 @@ impl App {
     /// stay empty until the first hide.
     pub fn refresh_on_show(&mut self) {
         self.pointer = None;
+        for p in &mut self.plugins {
+            p.summoned();
+        }
         if self.query.is_empty() {
             self.refresh_results();
         }
@@ -368,7 +426,7 @@ impl App {
     /// Get the renderer, creating it if needed (first show or after hide).
     pub fn ensure_renderer(&mut self) -> Option<&mut Renderer> {
         if self.renderer.is_none() {
-            match Renderer::new(self.translucent, self.dark, self.tint) {
+            match Renderer::new(&self.look) {
                 Ok(r) => self.renderer = Some(r),
                 Err(e) => {
                     crate::dlog!("renderer creation failed: {e}");
@@ -385,6 +443,20 @@ impl App {
     pub fn list_changed(&mut self) {
         if matches!(self.mode, Mode::Search) {
             self.requery();
+        }
+    }
+
+    /// Whether some plugin wants to hear of what is copied.
+    pub fn watches_clipboard(&self) -> bool {
+        let id = crate::plugins::clipboard::ID;
+        self.plugins.iter().any(|p| p.id() == id)
+    }
+
+    /// Text was put on the clipboard, by any program. Only for when
+    /// [`Self::watches_clipboard`].
+    pub fn copied(&mut self, text: &str) {
+        for p in &mut self.plugins {
+            p.copied(text);
         }
     }
 
@@ -440,6 +512,11 @@ impl App {
     /// Everything there is to draw.
     pub fn frame(&self) -> Frame<'_> {
         Frame {
+            view: match &self.listing {
+                Listing::View { title, .. } => Some(title),
+                Listing::Settings => Some("Settings"),
+                _ => None,
+            },
             query: &self.query,
             args: self.arg_fields(),
             arg_focus: self.arg_focus(),
@@ -448,6 +525,7 @@ impl App {
             selected: self.selected,
             sections: &self.sections,
             dimmed: &self.dimmed,
+            note: &self.note,
             enter_hint: self.enter_hint(),
             scroll: self.scroll,
             panel: self.panel(),
@@ -483,6 +561,12 @@ impl App {
         // In the sources view Enter flips the row; nothing is launched.
         if self.listing == Listing::Manage {
             self.toggle_selected();
+            return UiOutcome::Stay;
+        }
+        if self.listing == Listing::Settings {
+            return self.change_setting();
+        }
+        if self.open_view() {
             return UiOutcome::Stay;
         }
         let args = self.arg_values();

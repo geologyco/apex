@@ -6,7 +6,7 @@
 //! file. The distinction decides how to launch, where to reveal, and whether
 //! elevating is even possible.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::Win32::System::Com::{
@@ -93,10 +93,29 @@ unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<
     }
 }
 
+/// The folders that change when an app comes or goes: those of the Start
+/// menu, and the one with a folder for each packaged app.
+pub fn folders() -> Vec<PathBuf> {
+    let menu = r"Microsoft\Windows\Start Menu\Programs";
+    [
+        ("APPDATA", menu),
+        ("ProgramData", menu),
+        ("LOCALAPPDATA", "Packages"),
+    ]
+    .into_iter()
+    .filter_map(|(base, folder)| Some(Path::new(&std::env::var_os(base)?).join(folder)))
+    .collect()
+}
+
 /// Whether an entry resolves to a real file, rather than an
 /// AppUserModelID.
 fn is_file_entry(app_id: &str) -> bool {
     Path::new(app_id).is_file()
+}
+
+/// The file an entry came from, if it is one that came from a file.
+pub fn file(app_id: &str) -> Option<String> {
+    is_file_entry(app_id).then(|| app_id.to_string())
 }
 
 /// Whether an entry can be run as administrator. Packaged (Store) apps

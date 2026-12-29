@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::ffi::CString;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
@@ -64,8 +65,6 @@ pub mod c {
     pub const ANTIALIAS_GRAY: c_int = 2;
     // cairo_hint_metrics_t
     pub const HINT_METRICS_OFF: c_int = 1;
-    // cairo_line_cap_t and cairo_line_join_t
-    pub const ROUND: c_int = 1;
     // PangoAlignment
     pub const LEFT: c_int = 0;
     pub const RIGHT: c_int = 2;
@@ -90,13 +89,9 @@ pub mod c {
         pub fn cairo_set_source_rgba(cr: *mut Cairo, r: f64, g: f64, b: f64, a: f64);
         pub fn cairo_set_source_surface(cr: *mut Cairo, surface: *mut Surface, x: f64, y: f64);
         pub fn cairo_set_line_width(cr: *mut Cairo, width: f64);
-        pub fn cairo_set_line_cap(cr: *mut Cairo, cap: c_int);
-        pub fn cairo_set_line_join(cr: *mut Cairo, join: c_int);
         pub fn cairo_new_sub_path(cr: *mut Cairo);
         pub fn cairo_close_path(cr: *mut Cairo);
         pub fn cairo_move_to(cr: *mut Cairo, x: f64, y: f64);
-        pub fn cairo_line_to(cr: *mut Cairo, x: f64, y: f64);
-        pub fn cairo_curve_to(cr: *mut Cairo, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64);
         pub fn cairo_arc(cr: *mut Cairo, x: f64, y: f64, radius: f64, from: f64, to: f64);
         pub fn cairo_rectangle(cr: *mut Cairo, x: f64, y: f64, width: f64, height: f64);
         pub fn cairo_clip(cr: *mut Cairo);
@@ -196,7 +191,11 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new() -> Result<Self, Error> {
+    /// One that sets text in `font`, or in the desktop's own.
+    pub fn new(font: Option<&str>) -> Result<Self, Error> {
+        // Pango takes a list, and falls back along it.
+        let family = CString::new(font.map_or("Sans".into(), |f| format!("{f}, Sans")));
+        let family = family.unwrap_or(c"Sans".into());
         unsafe {
             let context = pango_font_map_create_context(pango_cairo_font_map_get_default());
             // Gray, since the colours of subpixel text show over a blur, and
@@ -216,7 +215,7 @@ impl Canvas {
 
             let fonts = Font::ALL.map(|font| {
                 let style = font.style();
-                let desc = pango_font_description_from_string(c"Sans".as_ptr());
+                let desc = pango_font_description_from_string(family.as_ptr());
                 pango_font_description_set_absolute_size(desc, (style.size * SCALE) as f64);
                 if style.semibold {
                     pango_font_description_set_weight(desc, SEMIBOLD);
@@ -568,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_click_lands_on_the_nearest_letter_of_any_length() {
-        let c = Canvas::new().unwrap();
+        let c = Canvas::new(None).unwrap();
         // One, two, three and four bytes long.
         let text = "aé€😀z";
         let ends: Vec<usize> = text
@@ -589,7 +588,7 @@ mod tests {
     #[test]
     fn spaces_count_towards_the_width() {
         // Or the caret would stay put while they are typed.
-        let c = Canvas::new().unwrap();
+        let c = Canvas::new(None).unwrap();
         assert_eq!(c.measure("", Font::Input), 0.0);
         assert!(c.measure("a  ", Font::Input) > c.measure("a ", Font::Input));
         assert!(c.measure("a ", Font::Input) > c.measure("a", Font::Input));

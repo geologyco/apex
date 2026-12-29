@@ -1,5 +1,5 @@
-//! Icons on Linux: the plain ones apex draws itself, and what `Icon=` in a
-//! `.desktop` file stands for in the desktop's icon theme.
+//! Icons on Linux: apex's own, and what `Icon=` in a `.desktop` file stands
+//! for in the desktop's icon theme.
 //!
 //! Only the index helper reads theme icons. Many are SVGs, and the library
 //! that draws those is large, so it is loaded only once one is needed.
@@ -32,63 +32,9 @@ fn drawn(draw: impl FnOnce(*mut Cairo) -> bool) -> Option<Icon> {
     ok.then(|| Icon::new(PX, PX, bgra))
 }
 
-/// One of the plain icons, in a gray that shows on light and dark alike.
+/// One of the plain icons.
 pub fn stock(which: Stock) -> Option<Icon> {
-    // Lines through these points, on a square of 24.
-    let lines: &[&[(f64, f64)]] = match which {
-        Stock::Application => &[&[
-            (5.0, 5.0),
-            (19.0, 5.0),
-            (19.0, 19.0),
-            (5.0, 19.0),
-            (5.0, 5.0),
-        ]],
-        Stock::Folder => &[&[
-            (3.0, 6.5),
-            (9.0, 6.5),
-            (11.0, 9.0),
-            (21.0, 9.0),
-            (21.0, 19.0),
-            (3.0, 19.0),
-            (3.0, 6.5),
-        ]],
-        Stock::Internet => &[&[(3.5, 12.0), (20.5, 12.0)]],
-        Stock::Script => &[
-            &[
-                (3.5, 5.0),
-                (20.5, 5.0),
-                (20.5, 19.0),
-                (3.5, 19.0),
-                (3.5, 5.0),
-            ],
-            &[(7.0, 9.5), (10.0, 12.0), (7.0, 14.5)],
-            &[(12.5, 15.0), (16.5, 15.0)],
-        ],
-    };
-    drawn(|cr| unsafe {
-        cairo_scale(cr, PX as f64 / 24.0, PX as f64 / 24.0);
-        cairo_set_source_rgba(cr, 0.557, 0.557, 0.596, 1.0);
-        cairo_set_line_width(cr, 1.6);
-        cairo_set_line_cap(cr, ROUND);
-        cairo_set_line_join(cr, ROUND);
-        for points in lines {
-            cairo_new_sub_path(cr);
-            for (x, y) in *points {
-                cairo_line_to(cr, *x, *y);
-            }
-        }
-        if which == Stock::Internet {
-            // The rest of a globe: its outline, and a meridian on either side.
-            cairo_new_sub_path(cr);
-            cairo_arc(cr, 12.0, 12.0, 8.5, 0.0, std::f64::consts::TAU);
-            for x in [6.5, 17.5] {
-                cairo_move_to(cr, 12.0, 3.5);
-                cairo_curve_to(cr, x, 9.0, x, 15.0, 12.0, 20.5);
-            }
-        }
-        cairo_stroke(cr);
-        true
-    })
+    Some(Icon::glyph(which))
 }
 
 /// Apex's own icon: the PNG of 48 pixels in `apex.ico`.
@@ -331,17 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn apex_and_the_plain_icons_have_something_on_them() {
-        let plain = [
-            Stock::Application,
-            Stock::Folder,
-            Stock::Internet,
-            Stock::Script,
-        ];
-        for icon in plain.map(stock).into_iter().chain([app()]) {
-            let icon = icon.unwrap();
-            assert_eq!(icon.bgra().len(), (icon.width * icon.height * 4) as usize);
-            assert!(icon.bgra().iter().any(|b| *b > 0));
-        }
+    fn the_icon_of_apex_has_something_on_it() {
+        let icon = app().unwrap();
+        assert_eq!(icon.bgra().len(), (icon.width * icon.height * 4) as usize);
+        assert!(icon.bgra().iter().any(|b| *b > 0));
     }
 }

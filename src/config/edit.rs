@@ -122,10 +122,9 @@ pub(super) fn upsert_key_text(text: &str, section: &str, key: &str, value: &str)
     join_lines(lines)
 }
 
-/// Persist a `[general]` boolean.
-pub fn set_general_flag_file(key: &str, value: bool) {
-    let v = if value { "true" } else { "false" };
-    edit_config_file(|text| upsert_key_text(text, "general", key, v));
+/// Persist one setting. `value` is as it stands in the file, quotes and all.
+pub fn set_value_file(section: &str, key: &str, value: &str) {
+    edit_config_file(|text| upsert_key_text(text, section, key, value));
 }
 
 pub(super) fn join_lines(lines: Vec<String>) -> String {

@@ -93,12 +93,10 @@ impl Config {
         }
     }
 
-    /// Plugins default to enabled when not mentioned in the file.
+    /// Whether a plugin is on. When the file does not say, all are but the
+    /// clipboard history: it keeps what other programs copy.
     pub fn plugin_enabled(&self, id: &str) -> bool {
-        match self.values.get(&("plugins".to_string(), id.to_lowercase())) {
-            Some(v) => v.eq_ignore_ascii_case("true"),
-            None => true,
-        }
+        self.flag("plugins", id, id != crate::plugins::clipboard::ID)
     }
 
     /// Boolean from the `[general]` section with a default.
@@ -287,7 +285,9 @@ mod tests {
         assert_eq!(cfg.hotkey_mods, 0x2 | 0x1);
         assert_eq!(cfg.hotkey_vk, 0x70 + 18);
         assert!(!cfg.plugin_enabled("search"));
-        assert!(cfg.plugin_enabled("unlisted"));
+        assert!(cfg.plugin_enabled("quicklinks"));
+        // It keeps what other programs copy, so it waits to be asked for.
+        assert!(!cfg.plugin_enabled("clipboard"));
     }
 
     #[test]
@@ -316,6 +316,22 @@ mod tests {
             cfg.script_folders(),
             DEFAULT_SCRIPT_FOLDERS.map(str::to_string).to_vec()
         );
+    }
+
+    #[test]
+    fn the_default_file_says_what_holds_without_it_and_its_examples_work() {
+        let (file, none) = (Config::from_text(DEFAULT_CONFIG), Config::from_text(""));
+        for (id, _) in crate::plugins::ALL {
+            assert!(file.string("plugins", id).is_some(), "{id}");
+            assert_eq!(file.plugin_enabled(id), none.plugin_enabled(id), "{id}");
+        }
+        let example = |line: &str| line.strip_prefix("#   ").map(str::to_string);
+        let examples: Vec<String> = DEFAULT_CONFIG.lines().filter_map(example).collect();
+        let cfg = Config::from_text(&examples.join("\n"));
+        assert_eq!(cfg.string("theme.dark", "highlight"), Some("#7aa2f740"));
+        assert_eq!(cfg.subtables("quicklinks").len(), 2);
+        assert_eq!(cfg.list_values(SOURCES), ["~/Applications"]);
+        assert_eq!(cfg.script_folders(), ["~/scripts"]);
     }
 
     #[test]

@@ -39,6 +39,15 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// How well `target` matches, with nothing typed yet matching all alike.
+    /// For lists that are shown whole until something is typed.
+    pub fn filter(&self, target: &Target) -> Option<i32> {
+        if self.chars.is_empty() {
+            return Some(0);
+        }
+        target.score(self)
+    }
+
     /// Whether `text`, in lower case already, is exactly what was typed.
     pub fn is(&self, text: &str) -> bool {
         text.chars().eq(self.chars.iter().copied())

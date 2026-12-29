@@ -33,6 +33,9 @@ impl App {
             return false;
         }
         let in_query = self.query_focused();
+        if in_query && self.query.is_empty() && matches!(edit, Edit::Backspace { .. }) {
+            return self.leave_view();
+        }
         let Some(field) = self.focused_field() else {
             return false;
         };
@@ -47,14 +50,19 @@ impl App {
     /// rather than editing either. True if `edit` was one of them:
     ///
     /// - Space straight after the selected row's alias jumps into its first
-    ///   argument, as in Raycast.
+    ///   argument, as in Raycast - or into the view it opens.
     /// - Backspace in an empty argument steps back to the field before it.
     /// - Left and Right carry on into the next field from either end of
     ///   one. With Shift they only ever select.
     pub(super) fn cross_fields(&mut self, edit: &Edit) -> bool {
         let count = self.args.fields.len();
         if count == 0 {
-            return false;
+            let query = &self.query;
+            let at_end = query.selection().is_none() && query.caret() == query.text().len();
+            return matches!(edit, Edit::Char(0x20))
+                && at_end
+                && self.alias_typed()
+                && self.open_view();
         }
         let focus = self.args.focus;
         let field = match focus {
@@ -211,7 +219,7 @@ impl App {
     pub fn clear_query(&mut self) {
         self.mode = Mode::Search;
         self.actions_return = None;
-        self.listing = Listing::Normal;
+        self.leave_listing();
         // Typed arguments go too, even if the same row comes back on top.
         self.args = ArgInput::default();
         self.query.clear();
