@@ -191,6 +191,7 @@ pub fn is_launchable(path: &Path) -> bool {
         .file_name()
         .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
     !hidden
+        && path.is_file()
         && path
             .to_str()
             .is_some_and(|p| crate::script::is_script(p) || launch::installed(p))

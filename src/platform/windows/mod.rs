@@ -10,8 +10,11 @@ pub mod switcher;
 pub mod system;
 pub mod window;
 
-/// Whether there is a tray for apex to have an icon in.
-pub const HAS_TRAY: bool = true;
+/// What the icon that apex has among those of the desktop is called there.
+pub const TRAY: Option<&str> = Some("Tray Icon");
+
+/// How keys pressed with a letter for a command are written, before that.
+pub const CTRL: &str = "Ctrl+";
 
 /// `config.toml` as it is first written: this system's part, and then the one
 /// that is the same on all.

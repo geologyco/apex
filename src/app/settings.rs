@@ -37,8 +37,8 @@ fn settings() -> [(&'static str, Vec<Setting>); 3] {
         "Start at Login",
         on_at_login,
     )];
-    if crate::platform::HAS_TRAY {
-        general.push(setting("general", "tray_icon", "Tray Icon", ON));
+    if let Some(name) = crate::platform::TRAY {
+        general.push(setting("general", "tray_icon", name, ON));
     }
     general.push(setting("general", "website_icons", "Website Icons", ON));
     let plugins = crate::plugins::ALL

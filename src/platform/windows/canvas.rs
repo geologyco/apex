@@ -22,6 +22,7 @@ use windows_numerics::Vector2;
 
 pub use windows::core::Error;
 
+use crate::editor::from_utf16;
 use crate::plugin::Icon;
 use crate::scene::{Band, Color, Font, INK_BOX, INPUT_H, Ink, Placement, Rect};
 
@@ -452,23 +453,12 @@ impl Canvas {
                 .HitTestPoint(x, INPUT_H / 2.0, &mut trailing, &mut inside, &mut metrics)
                 .ok()?;
         }
-        let mut units_left = metrics.textPosition as usize
-            + if trailing.as_bool() {
-                metrics.length as usize
-            } else {
-                0
-            };
-        // UTF-16 index back to a byte offset.
-        let mut bytes = 0;
-        for c in text.chars() {
-            let len16 = c.len_utf16();
-            if len16 > units_left {
-                break;
-            }
-            units_left -= len16;
-            bytes += c.len_utf8();
-        }
-        Some(bytes)
+        let past = if trailing.as_bool() {
+            metrics.length
+        } else {
+            0
+        };
+        Some(from_utf16(text, (metrics.textPosition + past) as usize))
     }
 }
 

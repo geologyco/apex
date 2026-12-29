@@ -1,4 +1,4 @@
-//! Running scripts on Linux with the program that runs them, chosen by their
+//! Running scripts with the program that runs them, chosen by their
 //! extension, so that one needs neither a `#!` line nor to be executable.
 //!
 //! A script runs from its own folder, by default with no window and no
@@ -71,34 +71,35 @@ pub fn read(path: &str) -> Option<(PipeReader, Reading)> {
 }
 
 fn command(program: &str, path: &str, args: &[String], window: Window, admin: bool) -> Vec<String> {
-    let before = match window {
-        // The words travel as "$@", so nothing in them is read as shell.
-        Window::Keep => vec!["sh", "-c", r#""$@"; exec "${SHELL:-sh}""#, "sh"],
-        _ => vec![],
-    };
-    let admin: &[_] = if admin {
-        &["pkexec", "--keep-cwd"]
-    } else {
-        &[]
-    };
     let options: &[_] = if program == "pwsh" {
         &["-NoProfile", "-File"]
     } else {
         &[]
     };
-    let argv = before
-        .into_iter()
-        .chain(admin.iter().copied())
-        .chain([program])
+    let mut argv: Vec<String> = std::iter::once(program)
         .chain(options.iter().copied())
         .chain([path])
         .chain(args.iter().map(String::as_str))
         .map(str::to_string)
         .collect();
+    if admin {
+        argv = launch::as_admin(argv, window);
+    }
+    let shell = |then| from_folder(launch::folder(path), argv.clone(), then);
     match window {
         Window::Hidden => argv,
-        Window::Keep | Window::Close => launch::in_terminal(argv),
+        Window::Keep => launch::in_terminal(shell(r#"; exec "${SHELL:-sh}""#)),
+        Window::Close => launch::in_terminal(shell("")),
     }
+}
+
+/// A shell that runs `argv` in `dir`, where a terminal need not start, and
+/// does `then` after that. The words travel as "$@", so nothing in them is
+/// read as shell.
+fn from_folder(dir: &str, argv: Vec<String>, then: &str) -> Vec<String> {
+    let run = format!(r#"cd "$0"; "$@"{then}"#);
+    let shell = ["sh".to_string(), "-c".to_string(), run, dir.to_string()];
+    shell.into_iter().chain(argv).collect()
 }
 
 #[cfg(test)]
@@ -119,20 +120,17 @@ mod tests {
     fn arguments_stay_whole_and_out_of_the_shell() {
         let args = ["a b".to_string(), "$(rm x)".to_string()];
         let run = |window, admin| command("bash", "/s/my script.sh", &args, window, admin);
+        let plain = ["bash", "/s/my script.sh", "a b", "$(rm x)"].map(str::to_string);
+        assert_eq!(run(Window::Hidden, false), plain);
+        let admin = run(Window::Hidden, true);
+        assert!(admin.len() > plain.len() && admin.ends_with(&plain));
+
+        let argv = ["printf", "%s|", "a b", "$(rm x)", "it's"].map(str::to_string);
+        let shell = from_folder("/usr", argv.to_vec(), "; pwd");
+        let out = Command::new(&shell[0]).args(&shell[1..]).output().unwrap();
         assert_eq!(
-            run(Window::Hidden, false),
-            ["bash", "/s/my script.sh", "a b", "$(rm x)"]
+            String::from_utf8_lossy(&out.stdout),
+            "a b|$(rm x)|it's|/usr\n"
         );
-        assert_eq!(
-            run(Window::Hidden, true)[..3],
-            ["pkexec", "--keep-cwd", "bash"]
-        );
-        // In a terminal, the shell that stays open gets them as arguments.
-        let kept = run(Window::Keep, false);
-        if !kept.is_empty() {
-            let tail = &kept[kept.len() - 8..];
-            assert_eq!(tail[..2], ["sh", "-c"]);
-            assert_eq!(tail[4..], ["bash", "/s/my script.sh", "a b", "$(rm x)"]);
-        }
     }
 }

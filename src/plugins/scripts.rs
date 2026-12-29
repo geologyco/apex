@@ -552,7 +552,7 @@ mod tests {
 
         // Paths compare as the system compares them.
         let other_case = p.item_for(r"c:\S\FLUSH-DNS.PS1");
-        assert_eq!(other_case.is_some(), cfg!(windows));
+        assert_eq!(other_case.is_some(), same_path("a", "A"));
         assert!(p.item_for(r"C:\s\gone.ps1").is_none());
     }
 

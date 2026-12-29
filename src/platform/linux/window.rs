@@ -14,9 +14,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -67,6 +65,7 @@ use xkbcommon::xkb::{self, Keysym, compose};
 use crate::app::{App, Key, UiOutcome};
 use crate::canvas::Canvas;
 use crate::editor::Edit;
+use crate::platform::unix::instance::Instance;
 use crate::plugin::ShellCommand;
 use crate::plugins::clipboard::MAX_TEXT;
 use crate::scene::{Band, Font, Placement, ROW_H, WINDOW_WIDTH};
@@ -99,21 +98,10 @@ pub fn list_changed() {
 pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
     let hidden = std::env::args().nth(1).as_deref() == Some("daemon");
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    let socket = Path::new(&dir).join("apex.sock");
-    // Whoever holds this is the one that stays. Held until this one ends.
-    let lock = File::create(Path::new(&dir).join("apex.lock"))?;
-    if lock.try_lock().is_err() {
-        // Only just started, it may not be listening yet.
-        for _ in 0..200 {
-            if hidden || UnixStream::connect(&socket).is_ok() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        return Err("the apex that is running does not answer".into());
-    }
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
+    let Some(instance) = Instance::first(dir.as_ref(), hidden)? else {
+        return Ok(());
+    };
+    let listener = &instance.listener;
     listener.set_nonblocking(true)?;
     let (mut woken, waker) = io::pipe()?;
     let _ = WAKE.set(waker);
@@ -193,7 +181,7 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             .and_then(|t| Timespec::try_from(t).ok());
         let mut fds = vec![
             PollFd::new(&conn, PollFlags::IN),
-            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(listener, PollFlags::IN),
             PollFd::new(&woken, PollFlags::IN),
         ];
         let texts = shell.arriving.iter();
@@ -245,7 +233,6 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             .exec()
             .into());
     }
-    let _ = std::fs::remove_file(&socket);
     Ok(())
 }
 

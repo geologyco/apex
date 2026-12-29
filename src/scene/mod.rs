@@ -2,8 +2,9 @@
 //! layout is in logical DIPs.
 //!
 //! What it is drawn with is [`crate::canvas`], which each system has its own
-//! of: Direct2D and DirectWrite on Windows, Cairo and Pango on Linux. The
-//! scene is described once, here, so the two look alike.
+//! of: Direct2D and DirectWrite on Windows, Cairo and Pango on Linux, Core
+//! Graphics and Core Text on macOS. The scene is described once, here, so
+//! they look alike.
 //!
 //! Wherever the frame is transparent, the live blur the compositor puts
 //! behind the window shows through - so when translucent, the background is
@@ -21,6 +22,7 @@ use std::borrow::Cow;
 
 use crate::canvas::{Canvas, ENTER, Error};
 use crate::editor::{FormEntry, TextField};
+use crate::platform::CTRL;
 use crate::plugin::{Action, ResultItem};
 
 use field::*;
@@ -49,7 +51,8 @@ pub struct Band {
 }
 
 impl Band {
-    /// The whole window, however tall.
+    /// The whole window, however tall. macOS says that its own way.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub const ALL: Band = Band {
         top: 0.0,
         bottom: f32::MAX,
@@ -380,6 +383,6 @@ fn hints(frame: &Frame) -> String {
         Some(PanelView::Form { .. }) => format!("Save {ENTER}      Field Tab"),
         Some(PanelView::TextInput { .. }) => format!("Confirm {ENTER}"),
         Some(PanelView::Actions { .. }) => format!("Run {ENTER}"),
-        None => format!("{} {ENTER}      Actions Ctrl+K", frame.enter_hint),
+        None => format!("{} {ENTER}      Actions {CTRL}K", frame.enter_hint),
     }
 }

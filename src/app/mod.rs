@@ -25,6 +25,7 @@ use crate::scene::{Band, Frame, InputHit, Look, PanelHit, PanelView, Renderer};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Hard cap on materialised rows. Generous: the default list holds every
 /// installed app, and the list scrolls. Plugins already build a `ResultItem`
@@ -61,7 +62,9 @@ const ACTION_UNPIN: &str = "__unpin";
 
 /// Length of the summon animation. Short enough that typing straight
 /// after the hotkey never feels held up - input is live from frame one.
-const SUMMON_MS: f32 = 110.0;
+pub const FADE: Duration = Duration::from_millis(110);
+/// How opaque the window is as that begins.
+pub const FADE_FROM: f32 = 0.6;
 
 /// Owner of rows the shell builds itself, which no plugin can activate.
 const SHELL: &str = "__shell";
@@ -230,8 +233,10 @@ pub enum Key {
     Home,
     End,
     Delete,
+    /// Which no Mac has.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Insert,
-    /// A letter pressed with Ctrl, in lower case.
+    /// A letter pressed with Ctrl, or with Command on a Mac, in lower case.
     Ctrl(char),
 }
 
@@ -472,17 +477,18 @@ impl App {
     }
 
     /// How opaque to draw the window right now: less than fully only while
-    /// the summon animation runs.
+    /// the summon animation runs. macOS fades a window by itself.
+    #[cfg(not(target_os = "macos"))]
     pub fn opacity(&mut self) -> f32 {
         let Some(started) = self.summon else {
             return 1.0;
         };
-        let t = (started.elapsed().as_millis() as f32 / SUMMON_MS).min(1.0);
+        let t = started.elapsed().div_duration_f32(FADE).min(1.0);
         if t >= 1.0 {
             self.summon = None;
         }
         // Eased, so the motion settles rather than stops.
-        0.6 + 0.4 * (1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+        1.0 - (1.0 - FADE_FROM) * (1.0 - t) * (1.0 - t) * (1.0 - t)
     }
 
     /// The open panel, as it is drawn and clicked.

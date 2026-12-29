@@ -26,12 +26,7 @@ pub struct Row {
 
 impl Row {
     /// `keywords` are what people may type instead of what the label says.
-    pub fn new(
-        id: &'static str,
-        label: &'static str,
-        keywords: &str,
-        icon: Option<Arc<Icon>>,
-    ) -> Self {
+    pub fn new(id: &'static str, label: &str, keywords: &str, icon: Option<Arc<Icon>>) -> Self {
         Self {
             id,
             title: label.strip_prefix("Apex: ").unwrap_or(label).into(),

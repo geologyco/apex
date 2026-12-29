@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use crate::canvas::c::*;
+use crate::platform::unix::library::function;
+use crate::platform::unix::{APP_ICON, ico};
 use crate::plugin::{Icon, Stock};
 
 /// Side of an icon in pixels: twice the size it is drawn at, for sharp edges
@@ -37,18 +39,9 @@ pub fn stock(which: Stock) -> Option<Icon> {
     Some(Icon::glyph(which))
 }
 
-/// What a PNG begins with.
-const PNG: &[u8] = b"\x89PNG";
-
-/// Apex's own icon: the PNG of 48 pixels in `apex.ico`.
+/// Apex's own icon.
 pub fn app() -> Option<Icon> {
-    static OWN: [u8; 4073] = *include_bytes!("../../../assets/apex.ico")
-        .split_at(4569)
-        .1
-        .first_chunk()
-        .unwrap();
-
-    png(&OWN)
+    png(&APP_ICON)
 }
 
 fn png(bytes: &[u8]) -> Option<Icon> {
@@ -72,7 +65,7 @@ fn png(bytes: &[u8]) -> Option<Icon> {
 /// A picture in one of the formats that websites have theirs in: PNG, SVG or
 /// ICO.
 pub fn decode(bytes: &[u8]) -> Option<Icon> {
-    if bytes.starts_with(PNG) {
+    if bytes.starts_with(ico::PNG) {
         return png(bytes);
     }
     if bytes.trim_ascii_start().starts_with(b"<") {
@@ -82,84 +75,17 @@ pub fn decode(bytes: &[u8]) -> Option<Icon> {
             svg(open(bytes.as_ptr(), bytes.len(), null_mut()))
         };
     }
-    ico(bytes)
-}
-
-/// Of the pictures in an `.ico`, the smallest that is large enough, or the
-/// largest there is.
-fn ico(bytes: &[u8]) -> Option<Icon> {
-    let entries = bytes.strip_prefix(b"\0\0\x01\0")?.get(2..)?.as_chunks().0;
-    let best = entries
-        .iter()
-        .take(bytes[4] as usize)
-        .min_by_key(|entry: &&[u8; 16]| {
-            // A 0 stands for 256. Of two as large, the one of more colours.
-            let side = entry[0].wrapping_sub(1) as u32 + 1;
-            (PX.saturating_sub(side), side, u8::MAX - entry[6])
-        })?;
-    let picture = bytes.get(number(best, 12)?..)?;
-    if picture.starts_with(PNG) {
-        png(picture)
-    } else {
-        bitmap(picture)
-    }
-}
-
-/// The four bytes at `at`, as a number.
-fn number(bytes: &[u8], at: usize) -> Option<usize> {
-    let four = bytes.get(at..)?.first_chunk()?;
-    Some(u32::from_le_bytes(*four) as usize)
-}
-
-/// A bitmap as an `.ico` has them: from the bottom up, and then a bit for each
-/// pixel that says whether it is clear.
-fn bitmap(bytes: &[u8]) -> Option<Icon> {
-    let (width, height) = (number(bytes, 4)?, number(bytes, 8)? / 2);
-    let bits = *bytes.get(14)? as usize;
-    if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
-        return None;
-    }
-    let colours = match number(bytes, 32)? {
-        _ if bits > 8 => 0,
-        0 => 1 << bits,
-        some => some.min(256),
-    };
-    let (palette, pixels) = bytes
-        .get(number(bytes, 0)?..)?
-        .split_at_checked(colours * 4)?;
-    // Each row fills up to a multiple of four bytes.
-    let row = |bits: usize| (width * bits).div_ceil(32) * 4;
-    let (pixels, clear) = pixels.split_at_checked(row(bits) * height)?;
-    // One with an alpha of its own need not have those bits.
-    let alpha = bits == 32 && pixels.iter().skip(3).step_by(4).any(|a| *a > 0);
-    let mut bgra = Vec::with_capacity(width * height * 4);
-    for y in (0..height).rev() {
-        for x in 0..width {
-            let from = &pixels[y * row(bits)..];
-            let bit = |of: &[u8], bits: usize| {
-                let past = 8 - bits - x * bits % 8;
-                of[x * bits / 8] as usize >> past & ((1 << bits) - 1)
-            };
-            let colour = match bits {
-                32 => &from[x * 4..],
-                24 => &from[x * 3..],
-                1 | 4 | 8 => palette.get(bit(from, bits) * 4..)?,
-                _ => return None,
-            };
-            let solid = match clear.get(y * row(1)..).filter(|c| c.len() >= row(1)) {
-                _ if alpha => colour[3],
-                Some(clear) if bit(clear, 1) == 1 => 0,
-                _ => 255,
-            };
-            let part = |c: &u8| (*c as u32 * solid as u32 / 255) as u8;
-            bgra.extend(colour.get(..3)?.iter().map(part));
-            bgra.push(solid);
+    match ico::best(bytes, PX)? {
+        ico::Picture::Png(bytes) => png(bytes),
+        ico::Picture::Pixels(icon) => {
+            let (width, height) = (icon.width as c_int, icon.height as c_int);
+            let mut bgra = icon.bgra().into_owned();
+            scaled(unsafe {
+                let at = bgra.as_mut_ptr();
+                cairo_image_surface_create_for_data(at, ARGB32, width, height, width * 4)
+            })
         }
     }
-    let (width, height) = (width as c_int, height as c_int);
-    scaled(unsafe {
-        cairo_image_surface_create_for_data(bgra.as_mut_ptr(), ARGB32, width, height, width * 4)
-    })
 }
 
 /// The icon for a file in a source folder. Only scripts have one; the rest
@@ -207,25 +133,6 @@ fn scaled(image: *mut Surface) -> Option<Icon> {
 }
 
 const RSVG: &CStr = c"librsvg-2.so.2";
-
-/// A function of a library that is only loaded once it is needed, and need
-/// not be there. `F` has to be the type of it.
-unsafe fn function<F>(library: &CStr, name: &CStr) -> Option<F> {
-    unsafe extern "C" {
-        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    const RTLD_LAZY: c_int = 1;
-    unsafe {
-        let library = dlopen(library.as_ptr(), RTLD_LAZY);
-        if library.is_null() {
-            crate::dlog!("icon: some cannot be drawn without {name:?}");
-            return None;
-        }
-        let function = dlsym(library, name.as_ptr());
-        (!function.is_null()).then(|| std::mem::transmute_copy(&function))
-    }
-}
 
 /// Takes over an SVG that the library has opened, and draws it.
 unsafe fn svg(handle: *mut c_void) -> Option<Icon> {

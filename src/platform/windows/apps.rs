@@ -28,13 +28,15 @@ const SOURCE_EXTENSIONS: [&str; 8] = ["exe", "lnk", "bat", "cmd", "ps1", "sh", "
 
 /// Whether a file in a source folder is one to list.
 pub fn is_launchable(path: &Path) -> bool {
+    let is_known = |ext: &str| {
+        SOURCE_EXTENSIONS
+            .iter()
+            .any(|w| ext.eq_ignore_ascii_case(w))
+    };
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            SOURCE_EXTENSIONS
-                .iter()
-                .any(|w| ext.eq_ignore_ascii_case(w))
-        })
+        .is_some_and(is_known)
+        && path.is_file()
 }
 
 /// Every app, in the shell's own order. Loads the shell and imaging DLLs for
