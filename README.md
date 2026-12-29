@@ -1,388 +1,141 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/shivajreddy/apex/main/assets/logo.png" width="128" alt="Apex logo">
+  <img src="https://raw.githubusercontent.com/shivajreddy/apex/main/assets/icon.webp" width="104" alt="">
 </p>
 
-# Apex
+<h1 align="center">Apex</h1>
 
-Ultra-fast, ultra-lightweight launcher for Windows and Linux. Raycast, but
-native.
+<p align="center">
+  <b>Launch at the speed of thought</b><br>
+  A small, native launcher for Windows, macOS and Linux.
+</p>
 
-- Win32 + Direct2D on Windows; Wayland, Cairo and Pango on Linux. No Electron,
-  no webview, no runtime.
-- Single small binary. Minimal RAM. Instant startup.
-- Few dependencies: the `windows` crate, or on Linux the ones for Wayland.
+<p align="center">
+  <a href="https://shiva.computer/apex">Website</a> ·
+  <a href="#install">Install</a> ·
+  <a href="https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md">Guide</a> ·
+  <a href="https://github.com/shivajreddy/apex/blob/main/CHANGELOG.md">What is new</a>
+</p>
 
-## Status
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/shivajreddy/apex/main/assets/apex-light.webp">
+    <img src="https://raw.githubusercontent.com/shivajreddy/apex/main/assets/apex-dark.webp" width="720" alt="The Apex window: a search bar above a list of pinned apps, suggestions and commands.">
+  </picture>
+</p>
 
-`v0.6.6`, pre-release. Working today: global hotkey (runs elevated so it works
-over admin windows), fuzzy app search with icons (desktop + Store apps),
-frecency ranking, quicklinks, apex commands, a tray icon, aliases, an actions
-panel, and a live acrylic backdrop. See [ROADMAP.md](ROADMAP.md) for
-what's shipped and what's next.
+- **Native.** Win32 and Direct2D on Windows, AppKit and Core Graphics on macOS,
+  Wayland and Cairo on Linux. No Electron, no web view, no runtime.
+- **Small.** One program of 1 to 1.5 MB, and 6 to 20 MB of memory while it waits.
+- **Fast.** A summon is a few milliseconds of work, and a typed letter a few
+  microseconds. CI fails when either gets slower.
+- **Yours.** One `config.toml` that it never rewrites behind your back. No account,
+  no telemetry.
 
-Linux support is newer: it is on `main`, in no release yet. The rest of this
-page is written for Windows; [Linux](#linux) has what is different there.
+## What it does
 
-A version written in [Blood](https://github.com/anomalyco/blood), for both
-systems, is kept on the `blood` branch.
+| | |
+|---|---|
+| **Apps** | Every installed app by any part of its name. What you open often comes first. |
+| **Quicklinks** | Links, folders and programs by a name of your own, with arguments typed right in the search bar. Raycast's links work as they are. |
+| **Calculator** | `20% of 150`, `12.5 km in mi`, `0xff in bin`: answered as you type. |
+| **Switch Windows** | Jump to an open window by its title. |
+| **Clipboard history** | The last 100 texts you copied, in memory only. Off until you ask for it. |
+| **Scripts** | Every script in a folder is a command. |
+| **Extensions** | A script can also bring a list of its own, in any language. |
+| **System** | Lock, sleep, restart, shut down, log out, empty the trash. |
+
+`Ctrl+K` (`Cmd+K` on a Mac) shows what else can be done with a row: set an alias,
+pin it to the top, hide it, copy its path. The
+[guide](https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md) has it all.
 
 ## Install
 
+### Windows 10 and 11
+
+In PowerShell, with `arm64` for `x64` on an ARM machine:
+
 ```powershell
+irm https://github.com/shivajreddy/apex/releases/latest/download/apex-windows-x64.zip -OutFile $env:TEMP\apex.zip
+Expand-Archive $env:TEMP\apex.zip $env:LOCALAPPDATA\Programs\Apex -Force
+& $env:LOCALAPPDATA\Programs\Apex\apex.exe
+```
+
+Then press `Ctrl+Esc`. Apex asks for administrator rights once, so that its
+hotkey also works while a window like Task Manager is in front. What you open
+with it runs as you.
+
+### macOS 11 and later
+
+```sh
+curl -L https://github.com/shivajreddy/apex/releases/latest/download/apex-macos.tar.gz | tar -xzC /Applications
+open /Applications/Apex.app
+```
+
+Then press `Option+Space`. Apex is not signed by an Apple developer account, so
+macOS blocks it when it is downloaded with a browser; with the lines above it
+does not.
+
+### Linux, on Wayland
+
+```sh
+mkdir -p ~/.local/bin
+curl -L https://github.com/shivajreddy/apex/releases/latest/download/apex-linux-x64.tar.gz | tar -xzC ~/.local/bin apex
+```
+
+Then bind a key to `~/.local/bin/apex` in your compositor: the guide has the
+lines for [Hyprland and Sway](https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md#linux).
+It needs `wlr-layer-shell`, which KDE Plasma, niri, labwc and others have too, and
+GNOME does not. There is an `arm64` build as well.
+
+### With cargo
+
+```sh
 cargo install apex-launcher
 ```
 
-The crate is `apex-launcher` because `apex` was taken; the binary is `apex`.
-For the latest commit rather than the last release:
+On Linux this takes a C compiler and the headers of cairo, pango and xkbcommon.
 
-```powershell
-cargo install --git https://github.com/shivajreddy/apex
+### Update
+
+Run the same lines again. On Windows quit Apex first, with `Apex: Quit`; on macOS
+and Linux, use `Apex: Restart` afterwards.
+
+Every file is built by GitHub from the tagged source, which
+`gh attestation verify <file> -R shivajreddy/apex` confirms.
+
+## Extend it
+
+Any script can put a list of its own into Apex. This one lists the pull requests
+of a project, and opens the one you pick:
+
+```sh
+#!/usr/bin/env bash
+# apex: list
+gh pr list -R shivajreddy/apex --json title,number,url \
+  --jq '.[] | "\(.title)\t#\(.number)\t\(.url)"'
 ```
 
-### From source
-
-```powershell
-cargo build --release
-
-New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Programs\Apex" -Force
-Copy-Item .\target\release\apex.exe "$env:LOCALAPPDATA\Programs\Apex\apex.exe" -Force
-Start-Process "$env:LOCALAPPDATA\Programs\Apex\apex.exe"
-```
-
-Install somewhere stable rather than running from `target\release\`: `cargo
-clean` wipes that directory, and a running apex holds a lock on its own exe
-that makes the next build fail.
-
-Running apex is what installs it. `setup::ensure` runs on every launch and
-registers, idempotently, from the `[general]` flags:
-
-| Flag | Effect |
-|---|---|
-| `start_menu` | Start menu shortcut, pointing at the running exe |
-| `start_on_startup` | elevated logon task (`Apex Elevated Logon`) |
-
-Both point at wherever the exe currently is, and both are removed on the next
-launch if you set the flag to `false`.
-
-### Upgrade
-
-```powershell
-cargo build --release
-Get-Process apex -ErrorAction SilentlyContinue | Stop-Process -Force
-Copy-Item .\target\release\apex.exe "$env:LOCALAPPDATA\Programs\Apex\apex.exe" -Force
-Start-Process "$env:LOCALAPPDATA\Programs\Apex\apex.exe"
-```
-
-## Usage
-
-| Key | |
-|---|---|
-| `Ctrl+Esc` | toggle the launcher (configurable) |
-| `Esc` | dismiss; in a quicklink's argument field, back to the query |
-| `↑` `↓` | move selection |
-| `Enter` | open |
-| `Ctrl+K` | actions for the selected result |
-| `←` `→` `Home` `End` | move the caret; `Ctrl` jumps by word, `Shift` selects |
-| `Ctrl+A` | select all |
-| `Ctrl+X` `Ctrl+C` `Ctrl+V` | cut, copy, paste - in the query and in any field |
-| `Tab` `Shift+Tab` | into and between a quicklink's argument fields; next field, in forms |
-
-The mouse works too: hover to highlight, click to launch, wheel to scroll,
-drag the scrollbar (or click its track to jump), click in the query to place
-the caret.
-
-Summoning apex with an empty query lists your most-used entries under
-`Suggestions`, then everything else - every app, quicklink and script -
-under `Commands`. The list scrolls, so the window stays the same height
-whether you have ten entries or three hundred. `Suggestions` is omitted
-entirely until you have launched something.
-
-Note: `Ctrl+Esc` normally opens the Start menu. Apex claims it with a
-low-level keyboard hook, on its own thread so a busy moment never makes it
-miss the chord - before the shell sees it, so it wins even over reserved
-combos (the Win key still opens Start).
-
-If summoning is unreliable, another app is almost certainly intercepting the
-key first. `Ctrl+Esc` is a shell chord, and tools that install their own
-keyboard hooks - a tiling window manager, Windhawk, remappers - sit in the
-same hook chain and can swallow the real keypress before Apex sees it. The
-robust fix is a chord nothing else claims:
-
-```toml
-[hotkey]
-modifiers = "ctrl"
-key = "space"
-```
-
-Tiling window managers also try to manage the popup. Tell yours to leave it
-alone - in GlazeWM, a `window_rules` `ignore` on `window_process: 'apex'`.
-
-If the Start menu is open when you summon apex, apex closes it first: Start
-sits in a shell layer above every other window and would otherwise cover the
-launcher.
-
-### Aliases
-
-`Ctrl+K` on any app or quicklink, `Set Alias…`, and type a short name. Typing
-that alias afterwards puts it first. Aliases live in `[aliases]`; a
-quicklink's alias points at its key (`gh = "github"`). Esc in a form or prompt
-opened from the actions panel steps back to that panel.
-
-### Quicklinks
-
-A quicklink opens a link, folder or program by name. Type `create quicklink`
-to make one, or `Ctrl+K` on an existing one to edit or delete it.
-
-A placeholder in the link makes the quicklink take an argument, filled in
-right in the search bar, the way Raycast does it. Select the quicklink and a
-field for each argument appears after the query: `Tab` moves into them
-(`Shift+Tab` back, and `←` `→` carry on from either end of one), `Esc`
-returns to the query, and `Enter` opens the link with the values
-substituted in - percent-encoded when the link is a URL. Typing the
-quicklink's alias and then a space jumps straight into its first argument,
-and Backspace in an empty one steps back out. `Enter` with a required
-argument still empty puts the caret there instead of opening anything.
-
-```toml
-[quicklinks.gify]
-name = 'Gify'
-link = 'https://giphy.com/search/{argument name="search"}'
-open_with = 'chrome'        # optional; defaults to the system handler
-```
-
-Raycast's syntax works as written, so links copy straight across:
-
-| Placeholder | |
-|---|---|
-| `{argument name="search"}` | an argument; placeholders sharing a name share one field |
-| `{argument}` | an unnamed argument, a field of its own each time |
-| `{argument name="lang" default="en"}` | optional: left empty, the default is used |
-| `{argument name="repo" \| raw}` | substituted as typed, not percent-encoded |
-| `{query}` | apex's original form, named by the word inside |
-
-A link takes up to three arguments. The modifiers `raw`, `percent-encode`,
-`trim`, `uppercase` and `lowercase` chain after a `|`; any other is ignored,
-and `options="..."` is accepted but shown as a plain text field. Raycast's
-other placeholders, such as `{clipboard}` or `{date}`, are not filled in
-automatically: each becomes an argument of that name. A `{GUID}`, as in
-`shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`, is left alone.
-
-A link that is a path may start with `~` and use `%NAME%` environment
-variables - expanded in the link's own text, never in a typed value - so one
-config can serve machines whose user folders differ.
-
-Prefer `'single quotes'`: they keep Windows paths like `C:\tools\x.exe`
-literal, with no escaping, and Raycast's double quotes as they are.
-
-### Scripts
-
-Every script in a script folder is a command: drop `flush-dns.ps1` into one
-and typing `flush` finds it. Apex runs each with the program that runs that
-kind of script - not whatever its file type opens, which for a `.ps1` is
-usually an editor:
-
-| Script | Runs with |
-|---|---|
-| `.ps1` | PowerShell 7 (`pwsh`), else Windows PowerShell |
-| `.bat` `.cmd` | `cmd` |
-| `.sh` | Git Bash - never WSL's `bash` |
-| `.py` `.pyw` | the Python launcher (`py`), else `python` |
-
-The folders are the `[scripts]` list:
-
-```toml
-[scripts]
-1 = '~\dotfiles\windows\scripts\apex'
-2 = 'D:\tools\scripts'
-```
-
-With no `[scripts]` section at all, apex looks in
-`~\dotfiles\windows\scripts\apex`, so every machine that shares a dotfiles
-repo gets its scripts with no config. Listing folders replaces that default,
-so include it to keep it; an empty `[scripts]` means no folders. A folder a
-machine does not have is skipped without complaint, so one list can serve
-several machines. Paths may start with `~` and use `%NAME%` variables.
-Folders are read one level deep - helpers can live in a subfolder - at
-startup and on `Apex: Reload`, which is what picks up a new script. A
-script's name is its file name, without the extension.
-
-A script runs from its own folder, as you rather than as administrator
-(`Ctrl+K` offers **Run as Administrator**), and with no window at all: it
-runs in the background, with its input closed, so one that stops to ask for
-something ends rather than waiting unseen. `Ctrl+K` > **Run in Terminal**
-runs it once in a terminal instead, to see its output, or why it failed;
-**Open in Explorer** shows where it lives. PowerShell runs scripts with
-`-ExecutionPolicy Bypass`, as a shortcut to them would: choosing to run one
-is the decision the policy exists to ask for.
-
-For a script that takes arguments, or should always show its window, make a
-quicklink to it - a quicklink whose link is a script runs it the same way:
-
-```toml
-[quicklinks.deploy]
-name = 'Deploy'
-link = '~\scripts\deploy.ps1 -Env {argument name="env" default="staging"}'
-window = 'keep'
-```
-
-Whatever follows the script's path is its arguments, split like a command
-line - wrap one with spaces in double quotes. Placeholders work as in any
-other link, and a value typed into one stays a single argument, spaces and
-all. `window` sets what the script's window does:
-
-| `window` | |
-|---|---|
-| `hidden` | no window - the default |
-| `keep` | a terminal that stays open afterwards, at a prompt in the script's folder |
-| `close` | a terminal that closes when the script ends |
-
-With `open_with` set, a script is opened by that program instead of run - in
-an editor, say.
-
-### Curating what shows up
-
-`Commands` lists every installed application, which usually includes
-uninstallers and bundled helpers you will never launch. `Ctrl+K` on any row
-offers **Hide from Apex**; `Apex: Manage Hidden Entries` lists what you hid,
-with **Unhide** to put it back.
-
-For the whole picture, `Apex: Sources & Commands` lists every source apex
-draws from - its own commands, quicklinks, scripts, each source folder, and
-the applications - as sections, with each entry marked **On** or **Off**. `Enter`
-flips the highlighted entry (turned-off rows are drawn faded), and `Ctrl+K`
-also offers **Turn Off All** / **Turn On All** for that source. It is the
-same switch as hiding: an entry that is off never appears in results.
-
-### Source folders
-
-Portable apps and loose scripts never get a Start Menu entry, so apex cannot
-see them by default. `Apex: Add Source Folder` takes a folder and indexes
-what is in it - `.exe` and `.lnk` files, and the scripts apex runs (`.ps1`,
-`.bat`, `.cmd`, `.sh`, `.py`, `.pyw`) - one level deep. A script there runs
-as one in a quicklink does, with no window; `Ctrl+K` > **Run in Terminal**
-shows one. `Apex: Manage Source Folders` lists what you have added, with
-**Remove Source Folder** behind `Ctrl+K`; removing reindexes immediately.
-
-```toml
-[sources]
-1 = 'D:\PortableApps'
-```
-
-Scanning is deliberately not recursive: a source pointed at a deep tree, or
-at a drive root by mistake, would stall indexing. The keys are just indices -
-a bare TOML key cannot hold a Windows path.
-
-### Apex commands
-
-Type `apex` to list them all; each is also reachable by its own word, and by
-hidden synonyms (`startup` finds Toggle Start at Login, `exit` finds Quit).
-
-| Command | |
-|---|---|
-| `Apex: Reload` | re-read apps, quicklinks, scripts, aliases and config from disk |
-| `Apex: Restart` | relaunch, the only way to apply `[hotkey]` / `[general]` |
-| `Apex: Quit` | exit |
-| `Apex: Open Config` | open `config.toml` in your editor |
-| `Apex: Open Config Folder` | reveal `%APPDATA%\apex` |
-| `Apex: Toggle Tray Icon` | show/hide the tray icon, and remember the choice |
-| `Apex: Toggle Start at Login` | flip `start_on_startup` and apply it now |
-| `Apex: Clear Launch History` | reset frecency ranking |
-| `Apex: Add Source Folder` | index an extra folder of apps and scripts |
-| `Apex: Manage Source Folders` | review source folders, and remove them |
-| `Apex: Manage Hidden Entries` | review what you have hidden, and restore it |
-| `Apex: Sources & Commands` | every source and its items, each with an on/off switch |
-
-Reload picks up hand-edits to `config.toml`, so editing it in your dotfiles
-and reloading is enough. `[general]` and `[hotkey]` still need a restart.
-
-## Configuration
-
-`%APPDATA%\apex\config.toml` - auto-created with commented defaults on first
-run. Symlink it into your dotfiles if that's how you roll.
-
-```toml
-[general]
-start_menu = true        # Start menu entry, refreshed each launch
-start_on_startup = true  # run Apex at sign-in (elevated logon task)
-tray_icon = true         # tray icon: Open / Reload / Open Config / Quit
-
-[appearance]
-backdrop = "acrylic"     # blur what's behind the window; "none" for solid
-theme = "system"         # follow Windows' light/dark setting; or "dark", "light"
-opacity = 0.5            # tint over the blur: 0.0 clear .. 1.0 solid
-animation = true         # fade in on summon; false shows it instantly
-
-[hotkey]
-modifiers = "ctrl"       # ctrl, alt, shift, win, joined with '+'; or "none"
-key = "escape"           # a-z, 0-9, f1-f24, space, escape, tab, grave, enter
-
-[plugins]
-search = true            # disabled plugins are never constructed: zero cost
-quicklinks = true
-scripts = true
-commands = true
-```
-
-The frosted background is Windows 11's own system backdrop
-(`DWMWA_SYSTEMBACKDROP_TYPE`, the same material Flow Launcher and PowerToys
-use), composited live by DWM behind an ordinary window: a video, a window
-change or a workspace switch behind apex blurs through as it happens, and it
-is there on the very first frame of every summon. `opacity` is the tint apex
-paints over it. On Windows before 22H2 (22621) apex falls back to the older
-blur-behind; with "Transparency effects" off, Windows draws it as a flat tint.
-
-Apex only ever rewrites the sections it owns - `[aliases]`, `[quicklinks.*]`,
-`[sources]`, `[hidden]`, and single `[general]` keys - by line surgery. Every
-other section, and every comment, is preserved byte-for-byte.
-
-Launch history is *not* kept here. It lives in
-`%LOCALAPPDATA%\apex\frecency.tsv`, because it rewrites on every launch and is
-machine-local - the config file is yours, and often lives in a git repo.
-
-The application index lives beside it, as `index.bin`. A helper process
-(`apex --index`, the same exe) enumerates installed apps and extracts their
-icons, writes the file, and exits, so the shell's enumeration and imaging
-libraries never load into the launcher itself. Apex reads the last index at
-startup and refreshes it in the background; `Apex: Reload` refreshes it on
-demand. It is safe to delete.
-
-## Runs as administrator
-
-Apex requires administrator (its manifest asks for it). This is deliberate:
-the global hotkey is a low-level keyboard hook, and while an **elevated**
-window (Task Manager, an installer, regedit) has focus, Windows UIPI hides
-keyboard input from a medium-integrity process - so a non-elevated apex simply
-cannot be summoned over those. Running elevated is the only way the hotkey
-works everywhere.
-
-- **First launch prompts for UAC.** After that, start-at-login uses a
-  scheduled task with highest privileges (`Apex Elevated Logon`), so apex
-  starts elevated at sign-in with no prompt. `start_on_startup = false`
-  removes the task. (The `HKCU` Run key can't launch an elevation-required
-  exe, so it is no longer used.)
-- **Apps you launch still run unelevated.** An elevated process would
-  otherwise start everything as administrator - Windows never consults the
-  target's manifest. So apex hands each launch to Explorer, which forwards it
-  to the desktop shell running as you, and the app comes back at normal
-  integrity. A program with arguments - a script's interpreter, a quicklink's
-  `open_with` - can't be forwarded that way, so apex asks the desktop's
-  Explorer to start it through its automation object, the documented route
-  from an elevated process to an unelevated one; only with no Explorer
-  running as the shell does it start elevated.
-- **Run as Administrator on demand.** `Ctrl+K` on any app or script offers
-  **Run as Administrator**, which starts it with apex's own elevated token -
-  no UAC prompt, since you already answered one for apex. Not offered for
-  Store apps, which cannot be elevated.
-- To stop apex running elevated, uninstall this build and the task:
-  `schtasks /delete /tn "Apex Elevated Logon" /f`.
-
-## Linux
-
-Apex needs a Wayland compositor with `wlr-layer-shell`. It is tested on
-Hyprland and Sway; KDE Plasma 6, niri and labwc have it too. GNOME does not.
-
-Building takes a C compiler and the headers of cairo, pango and xkbcommon.
-SVG icons need librsvg, which most desktops have:
+Save it in a script folder as `pull requests.sh`, and type `pull`. The guide says
+[how it works](https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md#extensions).
+
+## Small and fast
+
+Measured by [CI](https://github.com/shivajreddy/apex/actions/workflows/ci.yml) on
+GitHub's virtual machines:
+
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| The program | 1.1 MB | 1.0 MB | 1.5 MB |
+| Memory while hidden, after using all of it | 10.5 MB | 20 MB | 5.7 MB |
+| Work for a typed letter, with 1,000 apps | 13 µs | 16 µs | 12 µs |
+| Work for a summon | 3.7 ms | 1.5 ms | 0.7 ms |
+
+How that is done is in
+[the architecture](https://github.com/shivajreddy/apex/blob/main/docs/ARCHITECTURE.md),
+and what comes next in
+[the roadmap](https://github.com/shivajreddy/apex/blob/main/ROADMAP.md).
+
+## Build it
 
 ```sh
 sudo pacman -S --needed base-devel cairo pango libxkbcommon librsvg     # Arch
@@ -390,55 +143,23 @@ sudo apt install build-essential libcairo2-dev libpango1.0-dev libxkbcommon-dev 
 sudo dnf install gcc cairo-devel pango-devel libxkbcommon-devel librsvg2
 
 cargo build --release
-install -Dm755 target/release/apex ~/.local/bin/apex
 ```
 
-`apex daemon` starts it out of sight. `apex` shows or hides it, and starts it
-if it is not running. Wayland gives programs no global hotkeys, so the
-compositor's own config binds a key to `apex`, and asks for the blur. In
-Hyprland's `hyprland.lua`:
+On Windows and macOS `cargo build --release` is all. Before a pull request:
 
-```lua
-hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/apex daemon") end)
-hl.bind("ALT + Space", hl.dsp.exec_cmd("~/.local/bin/apex"))
-hl.layer_rule({ match = { namespace = "^apex$" }, blur = true, ignore_alpha = 0.1, no_anim = true })
+```sh
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test --release -- --ignored --nocapture budget
 ```
 
-In Sway, which has no blur (set `backdrop = "none"`, or a higher `opacity`):
+To release, raise the version in `Cargo.toml`, say what is new in `CHANGELOG.md`,
+and push a tag such as `v0.7.0`.
 
-```
-exec ~/.local/bin/apex daemon
-bindsym Mod1+space exec ~/.local/bin/apex
-```
-
-After an upgrade, `Apex: Restart` runs the new one.
-
-What is different from Windows:
-
-| | |
-|---|---|
-| Config | `~/.config/apex/config.toml`; no `[hotkey]`, `start_menu` or `tray_icon` |
-| History and index | `~/.local/state/apex` |
-| Applications | the `.desktop` files, with the icons of the desktop's theme |
-| Aliases | point at a `.desktop` file (`c = 'google-chrome.desktop'`), so they travel between machines |
-| `start_on_startup` | off by default; writes `~/.config/autostart/apex.desktop`, which desktops go by but Hyprland and Sway do not |
-| `theme = "system"` | follows the desktop's `color-scheme` setting |
-| Source folders | list scripts, and any file that is executable |
-| Scripts | `.sh` with bash, `.py` and `.pyw` with python3, `.ps1` with pwsh; the default folder is `~/dotfiles/linux/scripts/apex` |
-| `window = 'keep'` or `'close'` | runs a script in `$TERMINAL`, or the first terminal found |
-| Run as Administrator | for scripts, through `pkexec` |
-| `open_with` | a program, or the name of an app: `'Google Chrome'` |
-
-Two limits: input methods, as for Chinese or Japanese, do not work yet, and in
-Sway up to 1.12 a click elsewhere does not close the window; `Esc` or the
-hotkey does.
-
-## Known limitations
-
-**Aliases are machine-specific.** Desktop apps get an AppUserModelID of the
-form `Microsoft.AutoGenerated.{GUID}`, generated per machine, so an alias set
-on one box will not resolve on another. Quicklinks have no such problem.
+A version written in [Blood](https://github.com/anomalyco/blood) is kept on the
+`blood` branch.
 
 ## License
 
-MIT
+[MIT](https://github.com/shivajreddy/apex/blob/main/LICENSE)
