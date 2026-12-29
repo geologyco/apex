@@ -164,6 +164,7 @@ pub struct Ink {
 
 /// Everything the renderer needs for one frame.
 pub struct Frame<'a> {
+    pub look: &'a Look,
     /// The name of the view that is open, drawn before the query.
     pub view: Option<&'a str>,
     pub query: &'a TextField,
@@ -236,21 +237,12 @@ pub struct Placement {
 
 pub struct Renderer {
     pub canvas: Canvas,
-    palette: Palette,
-    /// How opaque the background is.
-    tint: f32,
 }
 
 impl Renderer {
     pub fn new(look: &Look) -> Result<Self, Error> {
         Ok(Self {
             canvas: Canvas::new(look.font.as_deref())?,
-            palette: *look.palette(),
-            tint: if look.translucent {
-                crate::canvas::tint(look.tint)
-            } else {
-                1.0
-            },
         })
     }
 
@@ -308,15 +300,15 @@ impl Renderer {
     /// Draw what of `frame` is in `band` onto the canvas, which has the rest
     /// from before.
     pub fn draw(&mut self, frame: &Frame, place: &Placement, band: Band) {
-        let p = &self.palette;
+        let p = frame.look.palette();
         let c = &mut self.canvas;
         // The compositor's live blur shows through wherever the frame is
         // transparent; when there is one, this is the tint over it. A solid
         // fill is not faded: without a backdrop a faded one would show as a
         // darkened slab rather than a fade. The foreground fades in over it.
         let background = Color {
-            a: if self.tint < 1.0 {
-                self.tint * place.opacity
+            a: if frame.look.translucent {
+                crate::canvas::tint(frame.look.tint) * place.opacity
             } else {
                 1.0
             },

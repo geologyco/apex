@@ -201,7 +201,8 @@ fn icon_of(page: &str) -> Option<Option<Icon>> {
     }
     let icon = urls.iter().find_map(|url| {
         let (bytes, _) = curl(url, &["--fail"])?;
-        crate::icon::decode(&bytes)
+        // Some have an empty one, to be spared the question.
+        crate::icon::decode(&bytes).filter(|icon| icon.bgra().iter().any(|b| *b > 0))
     });
     Some(icon.map(finished))
 }

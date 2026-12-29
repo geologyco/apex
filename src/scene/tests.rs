@@ -15,18 +15,13 @@ fn app() -> App {
         crate::plugin::Aliases::new([("d".into(), "docs".into())].into()),
     );
     let mut app = App::bare(&config);
+    app.look.translucent = true;
     app.plugins = vec![
         Box::new(links),
         Box::<crate::plugins::commands::Commands>::default(),
     ];
     app.refresh_on_show();
     app
-}
-
-fn look(translucent: bool, dark: bool) -> Look {
-    let mut look = Look::default();
-    (look.translucent, look.dark) = (translucent, dark);
-    look
 }
 
 fn place(app: &App, dpi: f32) -> Placement {
@@ -40,7 +35,7 @@ fn place(app: &App, dpi: f32) -> Placement {
 }
 
 fn renderer(place: &Placement) -> Renderer {
-    let mut renderer = Renderer::new(&look(true, true)).expect("a renderer");
+    let mut renderer = Renderer::new(&Look::default()).expect("a renderer");
     renderer.canvas.without_window(place);
     renderer
 }
@@ -97,12 +92,12 @@ fn moving_to_a_screen_of_another_scale_leaves_nothing_of_the_old_one() {
 
 #[test]
 fn the_window_is_see_through_only_when_there_is_a_blur_behind_it() {
-    let app = app();
+    let mut app = app();
     let place = place(&app, 96.0);
     // Of a pixel in the empty part of the search bar.
-    let alpha = |translucent| {
-        let mut r = Renderer::new(&look(translucent, true)).expect("a renderer");
-        r.canvas.without_window(&place);
+    let mut alpha = |translucent| {
+        app.look.translucent = translucent;
+        let mut r = renderer(&place);
         r.draw(&app.frame(), &place, Band::ALL);
         r.canvas.drawn()[((10 * place.width + 400) * 4 + 3) as usize]
     };
@@ -130,10 +125,10 @@ fn pictures() {
             Default::default(),
         )));
     let place = place(&app, 192.0);
-    let shoot = |app: &App, name: &str| {
+    let shoot = |app: &mut App, name: &str| {
         for dark in [true, false] {
-            let mut r = Renderer::new(&look(true, dark)).expect("a renderer");
-            r.canvas.without_window(&place);
+            app.look.dark = dark;
+            let mut r = renderer(&place);
             r.draw(&app.frame(), &place, Band::ALL);
             let theme = if dark { "dark" } else { "light" };
             let picture = bmp(&place, &r.canvas.drawn(), if dark { 60 } else { 200 });
@@ -141,17 +136,17 @@ fn pictures() {
         }
     };
     app.refresh_on_show();
-    shoot(&app, "summoned");
+    shoot(&mut app, "summoned");
     app.edit(Edit::Text("set"));
-    shoot(&app, "typed");
+    shoot(&mut app, "typed");
     app.open_actions();
-    shoot(&app, "actions");
+    shoot(&mut app, "actions");
     app.close_panel();
     app.clear_query();
     app.edit(Edit::Text("git"));
     app.key(Key::Tab, false, false);
     app.edit(Edit::Text("rust"));
-    shoot(&app, "argument");
+    shoot(&mut app, "argument");
 }
 
 /// A picture file of a frame, over a plain gray.

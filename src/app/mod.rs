@@ -252,8 +252,8 @@ pub enum UiOutcome {
 
 pub struct App {
     pub mode: Mode,
-    /// Present only while the window is visible; dropped on hide so the
-    /// process returns to baseline memory. Recreated lazily (~1ms) on show.
+    /// Made for the first frame. While the window is hidden only the fonts
+    /// are left of it (see [`Self::dismissed`]).
     pub renderer: Option<Renderer>,
     /// Its colours and font. The window sets `translucent` and `dark` in it.
     pub look: Look,
@@ -377,7 +377,7 @@ impl App {
             _ => None,
         };
         self.look.read(config);
-        // It keeps the old ones; the next frame makes another.
+        // It keeps the old font; the next frame makes another.
         self.renderer = None;
     }
 
@@ -423,7 +423,18 @@ impl App {
         }
     }
 
-    /// Get the renderer, creating it if needed (first show or after hide).
+    /// The window is gone: the next summon starts afresh, and only what it
+    /// would have to wait for stays in memory.
+    pub fn dismissed(&mut self) {
+        self.scrollbar_release();
+        self.summon = None;
+        self.clear_query();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.canvas.rest();
+        }
+    }
+
+    /// Get the renderer, creating it if needed.
     pub fn ensure_renderer(&mut self) -> Option<&mut Renderer> {
         if self.renderer.is_none() {
             match Renderer::new(&self.look) {
@@ -512,6 +523,7 @@ impl App {
     /// Everything there is to draw.
     pub fn frame(&self) -> Frame<'_> {
         Frame {
+            look: &self.look,
             view: match &self.listing {
                 Listing::View { title, .. } => Some(title),
                 Listing::Settings => Some("Settings"),

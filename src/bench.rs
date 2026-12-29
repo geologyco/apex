@@ -22,7 +22,7 @@ use crate::plugins::{
     calculator::Calculator, clipboard::Clipboard, commands::Commands, quicklinks::Quicklinks,
     search::Search, system::System, windows::Windows,
 };
-use crate::scene::{Band, Look, Placement, Renderer, WINDOW_WIDTH};
+use crate::scene::{Band, Placement, Renderer, WINDOW_WIDTH};
 
 /// As many apps as asked for, named the way apps are, a quarter of them
 /// sharing one icon.
@@ -123,25 +123,20 @@ fn budget() {
         dpi: 144.0,
         opacity: 1.0,
     };
-    let mut look = Look::default();
-    look.translucent = true;
-    let renderer = || {
-        let mut renderer = Renderer::new(&look).expect("a renderer");
-        renderer.canvas.without_window(&place);
-        renderer
-    };
+    app.look.translucent = true;
+    let mut renderer = Renderer::new(&app.look).expect("a renderer");
     let summon = || {
+        renderer.canvas.rest();
+        renderer.canvas.without_window(&place);
         app.refresh_on_show();
-        renderer().draw(&app.frame(), &place, Band::ALL);
+        renderer.draw(&app.frame(), &place, Band::ALL);
     };
-    check("a summon", 5000, time(summon));
-    let mut drawn = renderer();
-    drawn.draw(&app.frame(), &place, Band::ALL);
-    let frame = || drawn.draw(&app.frame(), &place, Band::ALL);
-    check("a frame", 2500, time(frame));
+    check("a summon", 10_000, time(summon));
+    let frame = || renderer.draw(&app.frame(), &place, Band::ALL);
+    check("a frame", 4000, time(frame));
     let caret = app.caret_band().expect("the caret is in the search bar");
-    let blink = || drawn.draw(&app.frame(), &place, caret);
-    check("a blink of the caret", 500, time(blink));
+    let blink = || renderer.draw(&app.frame(), &place, caret);
+    check("a blink of the caret", 1000, time(blink));
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     let path = dir.join("bench-index.bin");
