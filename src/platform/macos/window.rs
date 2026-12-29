@@ -98,6 +98,13 @@ fn toggle_soon() {
     on_main(toggle);
 }
 
+fn warm_up_soon() {
+    extern "C" fn warm_up(_: *mut c_void) {
+        with_view(View::warm_up);
+    }
+    on_main(warm_up);
+}
+
 pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
     let hidden = std::env::args().nth(1).as_deref() == Some("daemon");
     // The same folder however apex is started, which the system's own for
@@ -130,14 +137,7 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         }
     });
     if hidden {
-        // Finding the fonts takes longer than all else in a summon, so it is
-        // done before the first one.
-        let mut app = view.ivars().app.borrow_mut();
-        if let Some(renderer) = app.ensure_renderer() {
-            for font in Font::ALL {
-                renderer.canvas.measure("Apex", font);
-            }
-        }
+        warm_up_soon();
     } else {
         toggle_soon();
     }
@@ -188,6 +188,8 @@ struct Shell {
     panel: Retained<Panel>,
     /// The blur, with the view on top.
     backdrop: Retained<NSVisualEffectView>,
+    /// Pixels to a point, on the screen that the window was last on.
+    scale: Cell<f64>,
     shown: Cell<bool>,
     /// Whether what is selected is a text that an input method is still
     /// putting together.
@@ -556,13 +558,12 @@ fn copy(text: &str) {
 }
 
 /// The window's shape at its smallest, to be stretched in the middle. The blur
-/// and the shadow go by it.
-fn shape() -> Option<Retained<NSImage>> {
-    /// Enough for any screen.
-    const PIXELS: f64 = 4.0;
+/// and the shadow go by it. The blur takes its pixels for those of the screen,
+/// so it has to be made for a screen of that `scale`.
+fn shape(scale: f64) -> Option<Retained<NSImage>> {
     let radius = CORNER as f64 + 0.5;
     let side = 2.0 * radius + 1.0;
-    let (px, round) = (side * PIXELS, radius * PIXELS);
+    let (px, round) = (side * scale, radius * scale);
     let image = unsafe {
         let on = bitmap(null_mut(), px as usize, px as usize)?;
         let whole = NSRect::new(NSPoint::ZERO, NSSize::new(px, px));
@@ -618,13 +619,13 @@ impl View {
         let backdrop = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), whole);
         backdrop.setMaterial(NSVisualEffectMaterial::HUDWindow);
         backdrop.setWantsLayer(true);
-        backdrop.setMaskImage(shape().as_deref());
         panel.setContentView(Some(&backdrop));
 
         let view = Self::alloc(mtm).set_ivars(Shell {
             app: RefCell::new(app),
             panel: panel.clone(),
             backdrop: backdrop.clone(),
+            scale: Cell::new(0.0),
             shown: Cell::new(false),
             composing: Cell::new(false),
             blink: RefCell::new(None),
@@ -696,6 +697,20 @@ impl View {
         shell.panel.setAppearance(look.as_deref());
     }
 
+    /// Do ahead what takes most of the first summon: finding the fonts, and
+    /// having the system get ready for typed text.
+    fn warm_up(&self) {
+        if let Some(renderer) = self.ivars().app.borrow_mut().ensure_renderer() {
+            for font in Font::ALL {
+                renderer.canvas.measure("Apex", font);
+            }
+        }
+        if let Some(input) = self.inputContext() {
+            input.activate();
+            input.deactivate();
+        }
+    }
+
     fn toggle(&self) {
         let shell = self.ivars();
         if shell.shown.get() && shell.panel.isKeyWindow() {
@@ -719,6 +734,10 @@ impl View {
                 (app.content_height() as f64, app.animate)
             };
             if let Some(screen) = screen(mtm) {
+                let scale = screen.backingScaleFactor();
+                if shell.scale.replace(scale) != scale {
+                    shell.backdrop.setMaskImage(shape(scale).as_deref());
+                }
                 let NSRect { origin, size } = screen.visibleFrame();
                 let width = WINDOW_WIDTH as f64;
                 let left = origin.x + (size.width - width) / 2.0;
