@@ -12,7 +12,7 @@ pub const PX: u32 = 52;
 const WIDTH: f32 = 1.6;
 
 /// A gray that shows on light and dark alike.
-const GRAY: [f32; 3] = [152.0, 142.0, 142.0];
+const GRAY: [f32; 3] = [134.0, 125.0, 125.0];
 
 enum Stroke {
     /// Through these points. A single one makes a dot.
