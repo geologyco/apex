@@ -29,6 +29,9 @@
 //! A path may start with `~` and use `%NAME%` environment variables, so one
 //! config can serve machines whose user folders differ.
 //!
+//! One to a website has that website's own icon, once [`crate::favicons`] has
+//! fetched it.
+//!
 //! Quicklinks are created and edited from inside apex, which rewrites only
 //! the relevant `[quicklinks.*]` block - the rest of the file, comments
 //! included, is untouched. They live in the roaming config rather than in
@@ -37,7 +40,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::config;
+use crate::config::{self, Config};
+use crate::favicons::Favicons;
 use crate::fuzzy::{Query, Target};
 use crate::icon;
 use crate::plugin::{
@@ -154,9 +158,10 @@ impl IconCache {
     }
 }
 
-/// Which stock icon suits a link. Deliberately does not extract the target's
-/// real icon: that needs shell COM calls, and this runs on the UI thread
-/// during startup, before there is a message pump to service them.
+/// Which stock icon suits a link, for want of a better one. Deliberately does
+/// not extract the target's real icon: that needs shell COM calls, and this
+/// runs on the UI thread during startup, before there is a message pump to
+/// service them.
 fn icon_for(link: &str) -> Stock {
     if link.contains("://") {
         Stock::Internet
@@ -172,6 +177,8 @@ pub struct Quicklinks {
     /// [`CREATE_LABEL`], for the synthetic row.
     create: Target,
     icons: IconCache,
+    /// `None` when the config wants none.
+    sites: Option<Favicons>,
     /// The `[aliases]` table, one instance shared with the application
     /// plugin. An entry is ours when its target is one of our slugs (a slug
     /// never looks like an app id); the table keeps one alias per target.
@@ -179,6 +186,18 @@ pub struct Quicklinks {
 }
 
 impl Quicklinks {
+    /// Those in the config, with the icons of their websites. Those not there
+    /// yet are fetched, or with `again` all of them.
+    pub fn load(config: &Config, aliases: Aliases, again: bool) -> Self {
+        let mut links = Self::new(config.subtables(ID), aliases);
+        if config.general_flag("website_icons", true) {
+            links.sites = Some(Favicons::load());
+            links.update_icons();
+            links.fetch_icons(again);
+        }
+        links
+    }
+
     pub fn new(subtables: Vec<(String, HashMap<String, String>)>, aliases: Aliases) -> Self {
         let mut icons = IconCache::default();
         let mut entries: Vec<Entry> = Vec::new();
@@ -208,7 +227,28 @@ impl Quicklinks {
             entries,
             create: Target::new(CREATE_LABEL),
             icons,
+            sites: None,
             aliases,
+        }
+    }
+
+    fn fetch_icons(&mut self, again: bool) {
+        if let Some(sites) = &mut self.sites {
+            sites.fetch(self.entries.iter().map(|e| e.link.as_str()), again);
+        }
+    }
+
+    fn update_icons(&mut self) {
+        for e in &mut self.entries {
+            let site = self.sites.as_ref().and_then(|s| s.get(&e.link));
+            e.icon = site.or_else(|| self.icons.get(icon_for(&e.link)));
+        }
+    }
+
+    /// Take in the icons that were fetched meanwhile.
+    fn poll(&mut self) {
+        if self.sites.as_mut().is_some_and(Favicons::poll) {
+            self.update_icons();
         }
     }
 
@@ -322,13 +362,14 @@ impl Quicklinks {
                 ("window", &window),
             ],
         );
-        let art = self.icons.get(icon_for(&link));
-        let entry = Entry::new(slug, name, link, open_with, window, art);
+        let entry = Entry::new(slug, name, link, open_with, window, None);
         match self.entries.iter().position(|e| e.slug == entry.slug) {
             Some(i) => self.entries[i] = entry,
             None => self.entries.push(entry),
         }
         self.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        self.update_icons();
+        self.fetch_icons(false);
     }
 }
 
@@ -338,12 +379,19 @@ impl Plugin for Quicklinks {
     }
 
     fn refresh(&mut self) {
-        // Cheap and synchronous: this is one small file, unlike the app scan.
-        let cfg = config::Config::load();
-        *self = Self::new(cfg.subtables(ID), self.aliases.clone());
+        // Cheap and synchronous: these are two small files, unlike the app
+        // scan.
+        *self = Self::load(&Config::load(), self.aliases.clone(), true);
+    }
+
+    fn summoned(&mut self) {
+        self.poll();
+        // There may have been no network the last time.
+        self.fetch_icons(false);
     }
 
     fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
+        self.poll();
         let ranker = self.aliases.ranker(q);
         for e in &self.entries {
             if let Some((score, alias)) = ranker.rank(&e.matched, &e.slug) {
@@ -357,11 +405,13 @@ impl Plugin for Quicklinks {
     }
 
     fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
+        self.poll();
         self.find(payload)
             .map(|e| e.item(self.aliases.of(&e.slug), 0))
     }
 
     fn browse(&mut self, limit: usize, out: &mut Vec<ResultItem>) {
+        self.poll();
         let placed = placed(out, ID);
         out.extend(
             self.entries

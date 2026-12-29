@@ -21,6 +21,7 @@ mod appindex;
 mod bench;
 mod config;
 mod editor;
+mod favicons;
 mod frecency;
 mod fuzzy;
 mod glyphs;
@@ -33,13 +34,15 @@ mod scene;
 use platform::{apps, canvas, icon, launch, script, setup, switcher, system, window};
 
 fn main() {
-    // The index helper is this same exe: it builds the application index,
-    // writes it to disk and exits, keeping the libraries that takes out of
-    // the launcher. Decided before anything else so a helper never touches
+    // A helper is this same exe: it builds the application index or fetches
+    // the icons of websites and exits, keeping the libraries that takes out
+    // of the launcher. Decided before anything else so a helper never touches
     // the single-instance check, setup, or a window.
-    if std::env::args().nth(1).as_deref() == Some(appindex::HELPER_FLAG) {
-        appindex::helper_main();
-        return;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some(appindex::HELPER_FLAG) => return appindex::helper_main(),
+        Some(favicons::HELPER_FLAG) => return favicons::helper_main(&args[1..]),
+        _ => {}
     }
     let config = config::Config::load();
     if let Err(err) = window::run(&config) {

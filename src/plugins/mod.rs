@@ -25,8 +25,8 @@ pub const ALL: [(&str, Build); 8] = [
         Box::new(search::Search::new(aliases.clone()))
     }),
     (quicklinks::ID, |config, aliases| {
-        let links = config.subtables(quicklinks::ID);
-        Box::new(quicklinks::Quicklinks::new(links, aliases.clone()))
+        let links = quicklinks::Quicklinks::load(config, aliases.clone(), false);
+        Box::new(links)
     }),
     (scripts::ID, |config, aliases| {
         let folders = config.script_folders();

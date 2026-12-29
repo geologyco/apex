@@ -164,7 +164,7 @@ fn bmp(place: &Placement, bgra: &[u8], gray: u8) -> Vec<u8> {
     file.extend([1, 0, 32, 0]);
     file.extend([0; 24]);
     for pixel in bgra.chunks(4) {
-        let through = |c: u8| c + ((255 - pixel[3]) as u32 * gray as u32 / 255) as u8;
+        let through = |c: u8| c.saturating_add(((255 - pixel[3]) as u32 * gray as u32 / 255) as u8);
         file.extend([through(pixel[0]), through(pixel[1]), through(pixel[2]), 255]);
     }
     file

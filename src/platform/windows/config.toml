@@ -10,6 +10,9 @@ start_menu = true
 start_on_startup = true
 # Show a tray icon (right-click for Open / Reload / Config / Quit).
 tray_icon = true
+# Give a quicklink the icon of its website. Apex fetches each once, from that
+# website, and uses the network for nothing else.
+website_icons = true
 
 [appearance]
 # "acrylic" blurs whatever is behind the window, live ("Transparency effects"

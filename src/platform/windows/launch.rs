@@ -25,11 +25,14 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TokenElevation, TokenPrimary,
+    CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation, PSID, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenPrimary,
+    WinLowLabelSid,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, IDispatch, IServiceProvider};
+use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CreateProcessW, CreateProcessWithTokenW,
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
@@ -286,6 +289,42 @@ pub fn read(program: &str, args: &str, dir: &str) -> Option<(PipeReader, Reading
         let _ = CloseHandle(started.hThread);
     }
     Some((printed, Reading(started.hProcess)))
+}
+
+/// Give up the right to change anything of the user's or the system's, for
+/// this process and those it starts. It can still read, use the network and
+/// write to what it has open.
+///
+/// For a helper that reads what a website sent: it has apex's own rights, the
+/// administrator's.
+pub fn drop_rights() {
+    let drop = || unsafe {
+        let mut low = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = low.len() as u32;
+        let sid = PSID(low.as_mut_ptr().cast());
+        CreateWellKnownSid(WinLowLabelSid, None, Some(sid), &mut size)?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token)?;
+        let done = SetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            size_of_val(&label) as u32 + size,
+        );
+        let _ = CloseHandle(token);
+        done
+    };
+    if let Err(e) = drop() {
+        // Then it had better read nothing.
+        crate::dlog!("launch: could not drop the rights: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// The rights of the signed-in user, as the desktop's Explorer has them.
