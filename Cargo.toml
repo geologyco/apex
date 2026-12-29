@@ -2,16 +2,17 @@
 # The crate name `apex` was already taken on crates.io. The binary below is
 # still `apex`, so nothing about using it changes.
 name = "apex-launcher"
-version = "0.6.6"
+version = "0.7.0"
 edition = "2024"
-description = "Ultra-fast, ultra-lightweight launcher for Windows and Linux. Raycast, but native."
+description = "A small, fast launcher for Windows, macOS and Linux. Raycast, but native."
+homepage = "https://shiva.computer/apex"
 repository = "https://github.com/shivajreddy/apex"
 readme = "README.md"
 license = "MIT"
-keywords = ["launcher", "windows", "linux", "wayland", "productivity"]
-categories = ["gui", "os::windows-apis", "os::linux-apis"]
-# The logos are README chrome only; apex.ico is the one asset build.rs needs.
-exclude = ["assets/logo.png", "assets/logo-text.png"]
+keywords = ["launcher", "windows", "macos", "wayland", "productivity"]
+categories = ["gui", "os::windows-apis", "os::macos-apis", "os::linux-apis"]
+# apex.ico is the one asset that a build needs.
+exclude = [".*", "assets/*", "!assets/apex.ico"]
 
 [[bin]]
 name = "apex"
