@@ -23,10 +23,14 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
@@ -43,6 +47,7 @@ use windows::core::*;
 use crate::app::{App, Key, UiOutcome};
 use crate::editor::Edit;
 use crate::plugin::ShellCommand;
+use crate::plugins::clipboard::MAX_TEXT;
 use crate::scene;
 
 const CARET_TIMER_ID: usize = 1;
@@ -200,35 +205,14 @@ pub fn run(config: &crate::config::Config) -> Result<()> {
             size_of_val(&corner) as u32,
         );
         // Attach application state to the window.
-        let mut app = Box::new(App::new(crate::plugins(config), config));
-        app.dark = app.forced_dark.unwrap_or_else(|| !system_light_theme());
-        // Theme first: the backdrop's material is chosen by it.
-        set_dark_mode(hwnd, app.dark);
-        // Frame attributes and, if configured, the live backdrop - one
-        // ordered sequence (see `setup_frame`). If the system can't provide
-        // a backdrop, the renderer paints solid.
-        app.translucent = setup_frame(hwnd, config.acrylic());
+        let app = Box::new(App::new(config));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
-
-        if config.general_flag("tray_icon", true) {
-            add_tray(hwnd);
-        }
+        read_config(hwnd, config);
 
         // Global hotkey via low-level keyboard hook, on its own thread so it
         // can never miss the chord (see module docs).
         HOOK_HWND.store(hwnd.0 as isize, Relaxed);
-        HOOK_MODS.store(config.hotkey_mods, Relaxed);
-        HOOK_VK.store(config.hotkey_vk, Relaxed);
         let hook_thread = spawn_hook_thread();
-
-        // Belt-and-suspenders: UIPI skips our hook while an elevated window
-        // (e.g. Task Manager) has focus, but registered hotkeys still fire.
-        // In the normal case the hook swallows the chord before hotkey
-        // matching runs, so both never fire together. Non-fatal if taken.
-        let mods = HOT_KEY_MODIFIERS(config.hotkey_mods) | MOD_NOREPEAT;
-        if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, config.hotkey_vk).is_err() {
-            crate::dlog!("RegisterHotKey fallback unavailable (combo in use elsewhere)");
-        }
         crate::dlog!("hooks installed, entering message loop");
 
         let mut msg = MSG::default();
@@ -249,6 +233,49 @@ pub fn run(config: &crate::config::Config) -> Result<()> {
             let _ = UnhookWindowsHookEx(HHOOK(mouse as *mut core::ffi::c_void));
         }
         Ok(())
+    }
+}
+
+/// Take up what of the config is the window's: at the start, and again each
+/// time it was read anew.
+unsafe fn read_config(hwnd: HWND, config: &crate::config::Config) {
+    unsafe {
+        let Some(app) = app_mut(hwnd) else { return };
+        app.look.dark = app.forced_dark.unwrap_or_else(|| !system_light_theme());
+        // Theme first: the backdrop's material is chosen by it.
+        set_dark_mode(hwnd, app.look.dark);
+        // Frame attributes and, if configured, the live backdrop - one
+        // ordered sequence (see `setup_frame`). If the system can't provide
+        // a backdrop, the renderer paints solid.
+        let watch = app.watches_clipboard();
+        let live = setup_frame(hwnd, config.acrylic());
+        if let Some(app) = app_mut(hwnd) {
+            app.look.translucent = live;
+        }
+
+        if config.general_flag("tray_icon", true) {
+            add_tray(hwnd);
+        } else {
+            remove_tray(hwnd);
+        }
+
+        HOOK_MODS.store(config.hotkey_mods, Relaxed);
+        HOOK_VK.store(config.hotkey_vk, Relaxed);
+        // Belt-and-suspenders: UIPI skips our hook while an elevated window
+        // (e.g. Task Manager) has focus, but registered hotkeys still fire.
+        // In the normal case the hook swallows the chord before hotkey
+        // matching runs, so both never fire together. Non-fatal if taken.
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+        let mods = HOT_KEY_MODIFIERS(config.hotkey_mods) | MOD_NOREPEAT;
+        if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, config.hotkey_vk).is_err() {
+            crate::dlog!("RegisterHotKey fallback unavailable (combo in use elsewhere)");
+        }
+
+        // Asked for twice, it would tell twice.
+        let _ = RemoveClipboardFormatListener(hwnd);
+        if watch {
+            let _ = AddClipboardFormatListener(hwnd);
+        }
     }
 }
 
@@ -361,9 +388,13 @@ unsafe fn setup_frame(hwnd: HWND, acrylic: bool) -> bool {
         dwm_set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
         dwm_set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_NONE);
         dwm_set(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &BOOL(1));
-        let live = acrylic
-            && (dwm_set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_TRANSIENTWINDOW)
-                || set_accent_blur(hwnd));
+        let backdrop = if acrylic {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        let set = dwm_set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop);
+        let live = acrylic && (set || set_accent_blur(hwnd));
         // Only now: one frame change so DWM applies all of the above.
         frame_changed(hwnd);
         live
@@ -733,6 +764,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 repaint(hwnd);
                 LRESULT(0)
             }
+            WM_CLIPBOARDUPDATE => {
+                if let Some(text) = copied_text(hwnd)
+                    && let Some(app) = app_mut(hwnd)
+                {
+                    app.copied(&text);
+                }
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 on_keydown(hwnd, VIRTUAL_KEY(wparam.0 as u16));
                 LRESULT(0)
@@ -867,10 +906,18 @@ unsafe fn settle(hwnd: HWND, outcome: UiOutcome) {
             UiOutcome::Shell(cmd) => return run_shell_command(hwnd, cmd),
             UiOutcome::Stay => {}
             UiOutcome::Copy(text) => set_clipboard_text(hwnd, &text),
+            UiOutcome::Take(text) => {
+                set_clipboard_text(hwnd, &text);
+                return hide(hwnd);
+            }
             UiOutcome::Paste => {
-                if let Some(text) = clipboard_text(hwnd)
+                // Control characters go rather than turn into spaces: the
+                // common case is a URL copied with a line break after it.
+                let text = clipboard_text(hwnd, MAX_PASTE);
+                if let Some(mut text) = text
                     && let Some(app) = app_mut(hwnd)
                 {
+                    text.retain(|c| !c.is_control());
                     app.edit(Edit::Text(&text));
                 }
             }
@@ -891,12 +938,12 @@ unsafe fn run_shell_command(hwnd: HWND, cmd: ShellCommand) {
                 toggle_tray(hwnd);
                 hide(hwnd);
             }
-            // Answered by App, which owns both the history and the
-            // hidden set.
-            ShellCommand::ClearHistory
-            | ShellCommand::ShowHidden
-            | ShellCommand::ShowSources
-            | ShellCommand::ShowManage => repaint(hwnd),
+            ShellCommand::Settings => {
+                read_config(hwnd, &crate::config::Config::load());
+                repaint(hwnd);
+            }
+            // The rest is answered by App.
+            _ => repaint(hwnd),
         }
     }
 }
@@ -969,7 +1016,8 @@ unsafe fn toggle_tray(hwnd: HWND) {
         } else {
             add_tray(hwnd);
         }
-        crate::config::set_general_flag_file("tray_icon", !shown);
+        let value = if shown { "false" } else { "true" };
+        crate::config::set_value_file("general", "tray_icon", value);
     }
 }
 
@@ -1006,21 +1054,19 @@ unsafe fn reload_plugins(hwnd: HWND) {
         if let Some(app) = app_mut(hwnd) {
             app.reload();
         }
-        repaint(hwnd);
+        run_shell_command(hwnd, ShellCommand::Settings);
     }
 }
 
-/// Clipboard text as a single line.
-///
-/// Control characters are dropped rather than replaced with spaces: the
-/// common case is a URL copied with a trailing newline, where a space would
-/// corrupt it.
-unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
-    // CF_UNICODETEXT, spelled out to avoid pulling in the Ole feature.
-    const CF_UNICODETEXT: u32 = 13;
-    /// Cap: these are all one-line fields, not a document editor.
-    const MAX_CHARS: usize = 4096;
+// CF_UNICODETEXT, spelled out to avoid pulling in the Ole feature.
+const CF_UNICODETEXT: u32 = 13;
 
+/// Longest text to paste, in UTF-16 units: these are all one-line fields, not
+/// a document editor.
+const MAX_PASTE: usize = 4096;
+
+/// The text on the clipboard, up to `most` UTF-16 units of it.
+unsafe fn clipboard_text(hwnd: HWND, most: usize) -> Option<String> {
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return None;
@@ -1032,24 +1078,59 @@ unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
             if ptr.is_null() {
                 return None;
             }
-            let mut len = 0usize;
-            while len < MAX_CHARS && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let units = std::slice::from_raw_parts(ptr, GlobalSize(hglobal) / 2);
+            let end = units.iter().take(most).position(|unit| *unit == 0);
+            let end = end.unwrap_or(most.min(units.len()));
+            let s = String::from_utf16_lossy(&units[..end]);
             let _ = GlobalUnlock(hglobal);
             Some(s)
         })();
         // Always close, even if reading failed: leaving the clipboard open
         // blocks every other process from using it.
         let _ = CloseClipboard();
-        text.map(|s| s.chars().filter(|c| !c.is_control()).collect())
+        text
+    }
+}
+
+/// Text that was just copied, in this program or another, unless it is marked
+/// as a secret: with one of the first two formats, or a zero in the last.
+/// Password managers do, for it not to be kept.
+unsafe fn copied_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let format = |name| RegisterClipboardFormatW(name);
+        let marked = |format| IsClipboardFormatAvailable(format).is_ok();
+        if marked(format(w!("ExcludeClipboardContentFromMonitorProcessing")))
+            || marked(format(w!("Clipboard Viewer Ignore")))
+        {
+            return None;
+        }
+        // Others are told of it at the same moment, and may be reading it.
+        for _ in 0..5 {
+            if OpenClipboard(Some(hwnd)).is_ok() {
+                let allowed = GetClipboardData(format(w!("CanIncludeInClipboardHistory")))
+                    .ok()
+                    .and_then(|handle| {
+                        let hglobal = HGLOBAL(handle.0);
+                        let ptr = GlobalLock(hglobal) as *const u8;
+                        let first = (!ptr.is_null() && GlobalSize(hglobal) > 0).then(|| *ptr);
+                        let _ = GlobalUnlock(hglobal);
+                        first
+                    });
+                let _ = CloseClipboard();
+                if allowed == Some(0) {
+                    return None;
+                }
+                // More than is kept, for what is too long to be told by.
+                return clipboard_text(hwnd, MAX_TEXT + 1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
     }
 }
 
 /// Put `text` on the clipboard, for Ctrl+C / Ctrl+X.
 unsafe fn set_clipboard_text(hwnd: HWND, text: &str) {
-    const CF_UNICODETEXT: u32 = 13;
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return;
@@ -1259,7 +1340,7 @@ unsafe fn show(hwnd: HWND) {
                 a.caret_visible = true;
                 // The renderer was dropped on hide, so a theme change is
                 // picked up simply by choosing the palette again here.
-                a.dark = a.forced_dark.unwrap_or_else(|| !system_light_theme());
+                a.look.dark = a.forced_dark.unwrap_or_else(|| !system_light_theme());
                 a.summon = a.animate.then(std::time::Instant::now);
                 a.refresh_on_show();
                 a.content_height()
@@ -1275,7 +1356,7 @@ unsafe fn show(hwnd: HWND) {
         // Place while still hidden.
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         // The backdrop's material follows the theme, which may have changed.
-        if let Some(dark) = app_mut(hwnd).map(|a| a.dark) {
+        if let Some(dark) = app_mut(hwnd).map(|a| a.look.dark) {
             set_dark_mode(hwnd, dark);
         }
         // A normal window can't be painted before it is visible, and DWM
@@ -1393,6 +1474,25 @@ unsafe fn force_foreground(hwnd: HWND) -> bool {
             "force_foreground: has_prev={has_prev} prev={prev} attached={attached} fg_tid={fg_tid} our_tid={our_tid} won={won}"
         );
         won
+    }
+}
+
+/// Bring another program's window to the front. False when it is gone.
+///
+/// Apex loses the focus by it, which must not hide it just yet: this is in the
+/// middle of a key press, at the end of which it hides.
+pub fn hand_over(to: HWND) -> bool {
+    unsafe {
+        if !IsWindow(Some(to)).as_bool() {
+            return false;
+        }
+        if IsIconic(to).as_bool() {
+            let _ = ShowWindowAsync(to, SW_RESTORE);
+        }
+        BUSY.store(true, Relaxed);
+        let done = SetForegroundWindow(to).as_bool();
+        BUSY.store(false, Relaxed);
+        done
     }
 }
 

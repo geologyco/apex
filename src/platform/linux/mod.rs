@@ -6,10 +6,19 @@ pub mod icon;
 pub mod launch;
 pub mod script;
 pub mod setup;
+pub mod switcher;
+pub mod system;
 pub mod window;
 
-/// `config.toml` as it is first written.
-pub const DEFAULT_CONFIG: &str = include_str!("config.toml");
+/// Whether there is a tray for apex to have an icon in.
+pub const HAS_TRAY: bool = false;
+
+/// `config.toml` as it is first written: this system's part, and then the one
+/// that is the same on all.
+pub const DEFAULT_CONFIG: &str = concat!(
+    include_str!("config.toml"),
+    include_str!("../../config/default.toml")
+);
 
 /// The script folders when the file has no `[scripts]` section: the folder
 /// dotfiles keeps apex's scripts in, so every machine sharing that repo gets

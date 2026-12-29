@@ -21,19 +21,34 @@
 //! with its interpreter, from its own folder, as the signed-in user, with no
 //! window. The folders are read on a background thread, at startup and on
 //! reload, so one on a slow or absent drive never holds up the launcher.
+//!
+//! One with the line `apex: list` in a comment near its top is an extension:
+//! it opens a view of what it prints, a row to a line, with up to three
+//! fields that tabs set apart: `title`, `subtitle`, `value`. Enter opens a
+//! value with `://` in it as a link, and runs the script again with any other
+//! as its argument. A row without one has its title for a value.
 
+use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::config::{self, same_path};
 use crate::fuzzy::{Query, Target};
 use crate::icon;
-use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem, Stock};
+use crate::plugin::Stock;
+use crate::plugin::{Action, ActionResult, Aliases, Icon, NO_RESULTS, Note, Plugin, ResultItem};
 use crate::script::{self, Window};
 
 use super::placed;
 
 pub const ID: &str = "scripts";
+
+/// What makes a script an extension, and how many lines are read for it.
+const MARK: &str = "apex: list";
+const HEAD_LINES: usize = 10;
+
+/// The most that is read of what an extension prints, in bytes.
+const MAX_PRINTED: u64 = 1 << 20;
 
 struct Entry {
     /// The script's full path, and the payload: launch history, aliases and
@@ -42,23 +57,95 @@ struct Entry {
     /// Its file name, without the extension.
     name: Arc<str>,
     matched: Target,
+    /// Whether it is an extension.
+    lists: bool,
 }
 
 impl Entry {
-    fn new(path: String, name: String) -> Self {
+    fn new(path: String, name: String, lists: bool) -> Self {
         Self {
             matched: Target::new(&name),
             path: path.into(),
             name: name.into(),
+            lists,
         }
     }
+}
+
+/// A line that an extension printed.
+struct Row {
+    title: Arc<str>,
+    subtitle: String,
+    value: Arc<str>,
+    matched: Target,
+}
+
+impl Row {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split('\t').map(str::trim);
+        let title = fields.next().filter(|t| !t.is_empty())?;
+        let subtitle = fields.next().unwrap_or_default();
+        let value = fields.next().filter(|v| !v.is_empty()).unwrap_or(title);
+        Some(Self {
+            title: title.into(),
+            subtitle: subtitle.to_string(),
+            value: value.into(),
+            matched: Target::new(&format!("{title} {subtitle}")),
+        })
+    }
+}
+
+/// The view of an extension that is open.
+struct View {
+    script: Arc<str>,
+    rows: Vec<Row>,
+    /// While it has yet to print them all.
+    running: Option<(Receiver<Vec<Row>>, script::Reading)>,
+}
+
+impl View {
+    fn open(script: &str) -> Self {
+        let running = script::read(script).map(|(printed, reading)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = printed.take(MAX_PRINTED).read_to_end(&mut bytes);
+                let text = String::from_utf8_lossy(&bytes);
+                // Ignored if the view was closed meanwhile.
+                let _ = tx.send(text.lines().filter_map(Row::parse).collect());
+                crate::window::list_changed();
+            });
+            (rx, reading)
+        });
+        Self {
+            script: script.into(),
+            rows: Vec::new(),
+            running,
+        }
+    }
+
+    /// Take in the rows once they are there.
+    fn poll(&mut self) {
+        if let Some((rows, _)) = &self.running
+            && let Ok(rows) = rows.try_recv()
+        {
+            self.rows = rows;
+            self.running = None;
+        }
+    }
+}
+
+fn is_link(value: &str) -> bool {
+    value.contains("://")
 }
 
 pub struct Scripts {
     entries: Vec<Entry>,
     /// A read of the folders still in progress on a background thread.
     pending: Option<Receiver<Vec<Entry>>>,
+    view: Option<View>,
     icon: Option<Arc<Icon>>,
+    list_icon: Arc<Icon>,
     /// The `[aliases]` table, shared with the other plugins. A script's
     /// alias points at its path.
     aliases: Aliases,
@@ -69,7 +156,9 @@ impl Scripts {
         Self {
             entries: Vec::new(),
             pending: Some(spawn_scan(folders)),
+            view: None,
             icon: icon::stock(Stock::Script).map(Arc::new),
+            list_icon: Arc::new(Icon::glyph(Stock::List)),
             aliases,
         }
     }
@@ -99,10 +188,14 @@ impl Scripts {
             title: e.name.clone(),
             badge: alias,
             category: "".into(),
-            subtitle: "Script".into(),
+            subtitle: if e.lists { "Extension" } else { "Script" }.into(),
             payload: e.path.clone(),
             score,
-            icon: self.icon.clone(),
+            icon: if e.lists {
+                Some(self.list_icon.clone())
+            } else {
+                self.icon.clone()
+            },
         }
     }
 }
@@ -114,9 +207,6 @@ impl Plugin for Scripts {
 
     fn refresh(&mut self) {
         let cfg = config::Config::load();
-        // The alias table is shared, but reloading it here as well keeps it
-        // current when this is the only plugin with aliases.
-        self.aliases.reload(cfg.aliases_map());
         // The current list stays until the new read lands, so it never
         // blinks empty.
         self.pending = Some(spawn_scan(cfg.script_folders()));
@@ -150,7 +240,65 @@ impl Plugin for Scripts {
         );
     }
 
+    fn takes_alias(&self, _payload: &str) -> bool {
+        true
+    }
+
+    fn has_view(&self, payload: &str) -> bool {
+        self.find(payload).is_some_and(|e| e.lists)
+    }
+
+    fn view(&mut self, payload: &str, q: &Query, out: &mut Vec<ResultItem>) -> Note {
+        let view = self.view.get_or_insert_with(|| View::open(payload));
+        view.poll();
+        for row in &view.rows {
+            if let Some(score) = q.filter(&row.matched) {
+                out.push(ResultItem {
+                    plugin: ID,
+                    title: row.title.clone(),
+                    badge: None,
+                    category: "".into(),
+                    subtitle: row.subtitle.clone().into(),
+                    payload: row.value.clone(),
+                    score,
+                    icon: Some(self.list_icon.clone()),
+                });
+            }
+        }
+        if view.running.is_some() {
+            "Loading\u{2026}".into()
+        } else {
+            NO_RESULTS
+        }
+    }
+
+    fn view_closed(&mut self) {
+        self.view = None;
+    }
+
+    fn verb(&self, item: &ResultItem) -> &'static str {
+        let opens = match self.view {
+            Some(_) => is_link(&item.payload),
+            None => self.has_view(&item.payload),
+        };
+        if opens { "Open" } else { "Run" }
+    }
+
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
+        if let Some(view) = &self.view {
+            let value = &*item.payload;
+            let started = if is_link(value) {
+                crate::launch::open(value, None)
+            } else {
+                script::run(&view.script, &[value.to_string()], Window::Hidden, false)
+            };
+            // Not recorded: the row may be another one next time.
+            return if started {
+                ActionResult::Dismiss
+            } else {
+                ActionResult::Done
+            };
+        }
         if script::run(&item.payload, &[], Window::default(), false) {
             ActionResult::Close
         } else {
@@ -164,21 +312,18 @@ impl Plugin for Scripts {
             id,
             label: label.to_string(),
         };
-        let mut actions = vec![
-            action("run", "Run"),
-            // A script runs unseen; this runs it once where it can be watched.
-            action("run_terminal", "Run in Terminal"),
-            action("run_as_admin", "Run as Administrator"),
-            action("reveal", crate::launch::REVEAL_LABEL),
-        ];
-        if let Some(alias) = self.aliases.of(&item.payload) {
-            actions.push(Action {
-                id: "remove_alias",
-                label: format!("Remove Alias \u{201c}{alias}\u{201d}"),
-            });
+        if self.view.is_some() {
+            return vec![action("run", self.verb(item)), action("copy", "Copy")];
         }
-        actions.push(action("set_alias", "Set Alias\u{2026}"));
-        actions
+        // A script runs unseen; this runs it once where it can be watched.
+        let watch = action("run_terminal", "Run in Terminal");
+        let reveal = action("reveal", crate::launch::REVEAL_LABEL);
+        let copy = action("copy", "Copy Path");
+        if self.has_view(&item.payload) {
+            return vec![watch, reveal, copy];
+        }
+        let admin = action("run_as_admin", "Run as Administrator");
+        vec![action("run", "Run"), watch, admin, reveal, copy]
     }
 
     fn run_action(&mut self, action_id: &str, item: &ResultItem, args: &[String]) -> ActionResult {
@@ -192,6 +337,7 @@ impl Plugin for Scripts {
         };
         match action_id {
             "run" => self.activate(item, args),
+            "copy" => ActionResult::Copy(path.to_string()),
             "run_terminal" => ran(script::run(path, &[], Window::Keep, false)),
             "run_as_admin" => ran(script::run(path, &[], Window::default(), true)),
             "reveal" => {
@@ -200,28 +346,8 @@ impl Plugin for Scripts {
                 // and shouldn't inflate its ranking.
                 ActionResult::Dismiss
             }
-            "set_alias" => ActionResult::RequestText {
-                prompt: format!("Alias for {}", item.title),
-                action_id: "set_alias",
-            },
-            "remove_alias" => {
-                self.aliases.remove(path);
-                config::remove_alias_file(path);
-                ActionResult::Done
-            }
             _ => ActionResult::Done,
         }
-    }
-
-    fn submit_text(&mut self, action_id: &str, item: &ResultItem, text: &str) -> ActionResult {
-        if action_id == "set_alias" {
-            let alias = config::sanitize_key(text);
-            if !alias.is_empty() {
-                self.aliases.set(&alias, &item.payload);
-                config::upsert_alias_file(&alias, &item.payload);
-            }
-        }
-        ActionResult::Done
     }
 }
 
@@ -263,7 +389,8 @@ fn scan(folders: &[String]) -> Vec<Entry> {
             if entries.iter().any(|e| same_path(&e.path, full)) {
                 continue;
             }
-            entries.push(Entry::new(full.to_string(), name.to_string()));
+            let lists = is_extension(&path);
+            entries.push(Entry::new(full.to_string(), name.to_string(), lists));
         }
     }
     entries.sort_by(|a, b| {
@@ -273,6 +400,21 @@ fn scan(folders: &[String]) -> Vec<Entry> {
             .then_with(|| a.name.cmp(&b.name))
     });
     entries
+}
+
+/// Whether the script at `path` has the [`MARK`] near its top, in a comment
+/// of whichever kind its language has.
+fn is_extension(path: &std::path::Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // Lines that never end would be read whole.
+    let head = BufReader::with_capacity(1024, file.take(4096)).split(b'\n');
+    head.map_while(Result::ok).take(HEAD_LINES).any(|line| {
+        let line = String::from_utf8_lossy(&line).to_lowercase();
+        let words = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+        words.strip_prefix("rem ").unwrap_or(words).trim() == MARK
+    })
 }
 
 #[cfg(test)]
@@ -326,7 +468,9 @@ mod tests {
         Scripts {
             entries,
             pending: None,
+            view: None,
             icon: None,
+            list_icon: Arc::new(Icon::glyph(Stock::List)),
             aliases: Aliases::default(),
         }
     }
@@ -390,8 +534,8 @@ mod tests {
     #[test]
     fn scripts_are_found_by_name_and_alias() {
         let mut p = plugin(vec![
-            Entry::new(r"C:\s\flush-dns.ps1".into(), "flush-dns".into()),
-            Entry::new(r"C:\s\deploy.sh".into(), "deploy".into()),
+            Entry::new(r"C:\s\flush-dns.ps1".into(), "flush-dns".into(), false),
+            Entry::new(r"C:\s\deploy.sh".into(), "deploy".into(), false),
         ]);
         let mut out = Vec::new();
         p.query(&Query::new("dns"), &mut out);
@@ -415,8 +559,8 @@ mod tests {
     #[test]
     fn browse_skips_what_history_already_placed() {
         let mut p = plugin(vec![
-            Entry::new(r"C:\s\a.ps1".into(), "a".into()),
-            Entry::new(r"C:\s\b.ps1".into(), "b".into()),
+            Entry::new(r"C:\s\a.ps1".into(), "a".into(), false),
+            Entry::new(r"C:\s\b.ps1".into(), "b".into(), false),
         ]);
         let mut out = vec![p.item_for(r"C:\s\a.ps1").unwrap()];
         p.browse(8, &mut out);
@@ -426,15 +570,92 @@ mod tests {
 
     #[test]
     fn a_script_offers_running_it_watching_it_and_finding_it() {
-        let p = plugin(vec![Entry::new(r"C:\s\a.ps1".into(), "a".into())]);
+        let p = plugin(vec![Entry::new(r"C:\s\a.ps1".into(), "a".into(), false)]);
         let item = p.item(&p.entries[0], None, 0);
         let ids: Vec<&str> = p.actions(&item).iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
-            ["run", "run_terminal", "run_as_admin", "reveal", "set_alias"]
+            ["run", "run_terminal", "run_as_admin", "reveal", "copy"]
         );
-        p.aliases.set("x", r"C:\s\a.ps1");
-        let ids: Vec<&str> = p.actions(&item).iter().map(|a| a.id).collect();
-        assert!(ids.contains(&"remove_alias"));
+    }
+
+    #[test]
+    fn an_extension_says_so_near_its_top() {
+        let f = Fixture::new("mark", &["a.sh"]);
+        let path = f.0.join("a.sh");
+        for (text, is) in [
+            ("#!/bin/sh\n# apex: list\necho a\n", true),
+            ("REM Apex: List\r\n", true),
+            (":: apex: list\r\n", true),
+            ("<#\n  apex: list\n#>\n", true),
+            ("# apex: listen\n", false),
+            ("echo apex: list\n", false),
+            ("", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(is_extension(&path), is, "{text:?}");
+        }
+        let late = "#\n".repeat(HEAD_LINES) + "# apex: list\n";
+        std::fs::write(&path, late).unwrap();
+        assert!(!is_extension(&path));
+    }
+
+    #[test]
+    fn a_printed_line_is_a_title_a_subtitle_and_a_value() {
+        let fields = |line: &str| {
+            Row::parse(line).map(|r| (r.title.to_string(), r.subtitle, r.value.to_string()))
+        };
+        let row = |t: &str, s: &str, v: &str| Some((t.to_string(), s.to_string(), v.to_string()));
+        assert_eq!(fields("One"), row("One", "", "One"));
+        assert_eq!(fields("One\ttwo\r"), row("One", "two", "One"));
+        assert_eq!(fields("One\t\thttps://x"), row("One", "", "https://x"));
+        assert_eq!(fields("One\t two \t3\t4"), row("One", "two", "3"));
+        assert_eq!(fields("\ttwo\t3"), None);
+        assert_eq!(fields(""), None);
+    }
+
+    /// From the file to the rows, and back to the script with one of them.
+    #[test]
+    #[cfg(not(windows))]
+    fn an_extension_lists_what_it_prints_and_gets_the_picked_row_back() {
+        let f = Fixture::new("extension", &["fruit.sh"]);
+        let picked = f.file("picked");
+        std::fs::write(
+            f.0.join("fruit.sh"),
+            format!(
+                "#!/bin/sh\n# apex: list\n\
+                 if [ $# -gt 0 ]; then printf %s \"$1\" > '{picked}.new'; mv '{picked}.new' '{picked}'; exit; fi\n\
+                 printf 'Apple\\tred\\ta 1\\nPear\\tgreen\\n'\n"
+            ),
+        )
+        .unwrap();
+        let mut p = plugin(scan(&[f.dir()]));
+        let script = f.file("fruit.sh");
+        assert!(p.has_view(&script));
+        let wait = |ready: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "it never came");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut rows = Vec::new();
+        wait(&mut || {
+            rows.clear();
+            p.view(&script, &Query::new(""), &mut rows) == NO_RESULTS
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!((&*rows[0].title, &*rows[0].payload), ("Apple", "a 1"));
+        rows.clear();
+        p.view(&script, &Query::new("gre"), &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&*rows[0].title, "Pear");
+
+        let mut apple = Vec::new();
+        p.view(&script, &Query::new("app"), &mut apple);
+        assert_eq!(p.verb(&apple[0]), "Run");
+        assert!(matches!(p.activate(&apple[0], &[]), ActionResult::Dismiss));
+        wait(&mut || std::path::Path::new(&picked).exists());
+        assert_eq!(std::fs::read_to_string(&picked).unwrap(), "a 1");
     }
 }

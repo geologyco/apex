@@ -58,13 +58,22 @@ impl AppEntry {
 pub struct Search {
     entries: Vec<AppEntry>,
     pending: Option<Receiver<Vec<AppEntry>>>,
-    /// The `[aliases]` table, shared with the quicklinks plugin. Updated by
-    /// the Set/Remove Alias actions, which also write the config file.
+    /// The `[aliases]` table, shared with the shell and the other plugins.
     aliases: Aliases,
 }
 
 fn entries_of(index: AppIndex) -> Vec<AppEntry> {
     index.apps.into_iter().map(AppEntry::from_index).collect()
+}
+
+/// When the background thread has the index rebuilt.
+#[derive(Clone, Copy, PartialEq)]
+enum Rebuild {
+    /// In any case, with the last one to go on until then.
+    AtStart,
+    Now,
+    /// Only if apps have come or gone.
+    IfStale,
 }
 
 /// Load the index on a background thread so startup - and reloads - never
@@ -76,12 +85,17 @@ fn entries_of(index: AppIndex) -> Vec<AppEntry> {
 /// reload skips the stale copy and only delivers the rebuilt one. If the
 /// helper cannot run at all, the index is built in-process instead - that
 /// costs the memory the helper exists to save, but apex keeps working.
-fn spawn_index(use_cached: bool) -> Receiver<Vec<AppEntry>> {
+fn spawn_index(rebuild: Rebuild) -> Receiver<Vec<AppEntry>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if rebuild == Rebuild::IfStale && !appindex::is_stale() {
+            return;
+        }
         let started = std::time::Instant::now();
         let mut delivered = false;
-        if use_cached && let Some(index) = appindex::load() {
+        if rebuild == Rebuild::AtStart
+            && let Some(index) = appindex::load()
+        {
             delivered = tx.send(entries_of(index)).is_ok();
             crate::window::list_changed();
         }
@@ -112,7 +126,7 @@ impl Search {
     pub fn new(aliases: Aliases) -> Self {
         Self {
             entries: Vec::new(),
-            pending: Some(spawn_index(true)),
+            pending: Some(spawn_index(Rebuild::AtStart)),
             aliases,
         }
     }
@@ -152,14 +166,16 @@ impl Plugin for Search {
     }
 
     fn refresh(&mut self) {
-        // Aliases come back from disk too, so editing the config by hand and
-        // reloading is enough - no restart. Source folders are read by the
-        // helper itself.
-        self.aliases
-            .reload(crate::config::Config::load().aliases_map());
         // The current index stays in place until the rebuild lands, so the
         // list never blinks empty.
-        self.pending = Some(spawn_index(false));
+        self.pending = Some(spawn_index(Rebuild::Now));
+    }
+
+    fn summoned(&mut self) {
+        self.poll_index();
+        if self.pending.is_none() {
+            self.pending = Some(spawn_index(Rebuild::IfStale));
+        }
     }
 
     fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
@@ -192,6 +208,10 @@ impl Plugin for Search {
                 .take(limit)
                 .map(|e| e.item(self.aliases.of(&e.app_id), 0)),
         );
+    }
+
+    fn takes_alias(&self, _payload: &str) -> bool {
+        true
     }
 
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
@@ -227,16 +247,12 @@ impl Plugin for Search {
             id: "reveal",
             label: crate::launch::REVEAL_LABEL.to_string(),
         });
-        if let Some(alias) = self.aliases.of(&item.payload) {
+        if apps::file(&item.payload).is_some() {
             actions.push(Action {
-                id: "remove_alias",
-                label: format!("Remove Alias \u{201c}{alias}\u{201d}"),
+                id: "copy",
+                label: "Copy Path".to_string(),
             });
         }
-        actions.push(Action {
-            id: "set_alias",
-            label: "Set Alias\u{2026}".to_string(),
-        });
         actions
     }
 
@@ -270,28 +286,9 @@ impl Plugin for Search {
                 // launching it, and shouldn't inflate its ranking.
                 ActionResult::Dismiss
             }
-            "set_alias" => ActionResult::RequestText {
-                prompt: format!("Alias for {}", item.title),
-                action_id: "set_alias",
-            },
-            "remove_alias" => {
-                self.aliases.remove(&item.payload);
-                crate::config::remove_alias_file(&item.payload);
-                ActionResult::Done
-            }
+            "copy" => apps::file(&item.payload).map_or(ActionResult::Done, ActionResult::Copy),
             _ => ActionResult::Done,
         }
-    }
-
-    fn submit_text(&mut self, action_id: &str, item: &ResultItem, text: &str) -> ActionResult {
-        if action_id == "set_alias" {
-            let alias = crate::config::sanitize_key(text);
-            if !alias.is_empty() {
-                self.aliases.set(&alias, &item.payload);
-                crate::config::upsert_alias_file(&alias, &item.payload);
-            }
-        }
-        ActionResult::Done
     }
 }
 

@@ -144,7 +144,10 @@ fn rounded(r: &Rect, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 impl Canvas {
-    pub fn new() -> Result<Self> {
+    /// One that sets text in `font`, or in the system's own. For one that is
+    /// not there, Windows takes another.
+    pub fn new(font: Option<&str>) -> Result<Self> {
+        let family = HSTRING::from(font.unwrap_or("Segoe UI"));
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -153,7 +156,7 @@ impl Canvas {
                 .map(|font| {
                     let style = font.style();
                     let format = dwrite.CreateTextFormat(
-                        w!("Segoe UI"),
+                        &family,
                         None,
                         if style.semibold {
                             DWRITE_FONT_WEIGHT_SEMI_BOLD

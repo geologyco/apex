@@ -5,6 +5,10 @@ use super::*;
 impl App {
     /// Open the actions panel for the selected result.
     pub fn open_actions(&mut self) -> bool {
+        let action = |id, label: &str| Action {
+            id,
+            label: label.to_string(),
+        };
         let Some(item) = self.results.get(self.selected) else {
             return false;
         };
@@ -13,46 +17,52 @@ impl App {
         // come first; rows the shell builds itself - source folders - have no
         // owning plugin and still get the shell-level action below, so a
         // missing plugin means "no plugin actions", not "no panel".
-        let mut actions = if self.listing == Listing::Manage {
-            Vec::new()
-        } else {
-            self.plugins
-                .iter()
-                .find(|p| p.id() == item.plugin)
-                .map(|p| p.actions(item))
-                .unwrap_or_default()
-        };
+        let settings = matches!(self.listing, Listing::Manage | Listing::Settings);
+        let mut plugins = self.plugins.iter().filter(|_| !settings);
+        let plugin = plugins.find(|p| p.id() == item.plugin);
+        let mut actions = Vec::new();
+        if let Some(p) = plugin {
+            if p.has_view(&item.payload) {
+                actions.push(action(ACTION_ENTER, "Open"));
+            }
+            actions.extend(p.actions(item));
+        }
         // Shell-level, so it is offered on every row whatever produced it,
         // rather than each plugin reimplementing the same entry.
         match self.listing {
             Listing::Manage => {
                 let off = self.hidden.has(item.plugin, &item.payload);
                 let source = self.section_title(self.selected);
-                actions.push(Action {
-                    id: ACTION_TOGGLE,
-                    label: if off { "Turn On" } else { "Turn Off" }.to_string(),
-                });
-                actions.push(Action {
-                    id: ACTION_SOURCE_OFF,
-                    label: format!("Turn Off All in {source}"),
-                });
-                actions.push(Action {
-                    id: ACTION_SOURCE_ON,
-                    label: format!("Turn On All in {source}"),
-                });
+                let turn = if off { "Turn On" } else { "Turn Off" };
+                let (off, on) = (ACTION_SOURCE_OFF, ACTION_SOURCE_ON);
+                actions.push(action(ACTION_ENTER, turn));
+                actions.push(action(off, &format!("Turn Off All in {source}")));
+                actions.push(action(on, &format!("Turn On All in {source}")));
             }
-            Listing::Hidden => actions.push(Action {
-                id: ACTION_UNHIDE,
-                label: "Unhide".to_string(),
-            }),
-            Listing::Sources => actions.push(Action {
-                id: ACTION_REMOVE_SOURCE,
-                label: "Remove Source Folder".to_string(),
-            }),
-            Listing::Normal => actions.push(Action {
-                id: ACTION_HIDE,
-                label: "Hide from Apex".to_string(),
-            }),
+            Listing::Hidden => actions.push(action(ACTION_UNHIDE, "Unhide")),
+            Listing::Sources => {
+                actions.push(action(ACTION_REMOVE_SOURCE, "Remove Source Folder"));
+            }
+            Listing::Settings => actions.push(action(ACTION_ENTER, "Change")),
+            Listing::View { .. } => {}
+            Listing::Normal => {
+                if plugin.is_some_and(|p| p.takes_alias(&item.payload)) {
+                    if let Some(alias) = self.aliases.of(&item.payload) {
+                        let label = format!("Remove Alias \u{201c}{alias}\u{201d}");
+                        actions.push(action(ACTION_REMOVE_ALIAS, &label));
+                    }
+                    actions.push(action(ACTION_SET_ALIAS, "Set Alias\u{2026}"));
+                }
+                actions.push(if self.pinned.contains(&pin_key(item)) {
+                    action(ACTION_UNPIN, "Unpin")
+                } else {
+                    action(ACTION_PIN, "Pin to Top")
+                });
+                actions.push(action(ACTION_HIDE, "Hide from Apex"));
+            }
+        }
+        if actions.is_empty() {
+            return false;
         }
         // A fresh panel: nothing to go back to yet.
         self.actions_return = None;
@@ -107,9 +117,9 @@ impl App {
                 self.remove_source();
                 return UiOutcome::Stay;
             }
-            ACTION_TOGGLE => {
-                self.toggle_selected();
-                return UiOutcome::Stay;
+            ACTION_ENTER => {
+                self.mode = Mode::Search;
+                return self.activate_selected();
             }
             ACTION_SOURCE_OFF => {
                 self.set_source(true);
@@ -119,10 +129,27 @@ impl App {
                 self.set_source(false);
                 return UiOutcome::Stay;
             }
+            ACTION_PIN | ACTION_UNPIN => {
+                self.pin_selected(action_id == ACTION_PIN);
+                return UiOutcome::Stay;
+            }
+            ACTION_REMOVE_ALIAS => {
+                if let Some(item) = self.results.get(self.selected) {
+                    self.aliases.remove(&item.payload);
+                    crate::config::remove_alias_file(&item.payload);
+                }
+                return self.apply(ActionResult::Done);
+            }
             _ => {}
         }
         let args = self.arg_values();
-        let result = self.dispatch(|p, item| p.run_action(action_id, item, &args));
+        let result = match (action_id, self.results.get(self.selected)) {
+            (ACTION_SET_ALIAS, Some(item)) => ActionResult::RequestText {
+                prompt: format!("Alias for {}", item.title),
+                action_id,
+            },
+            _ => self.dispatch(|p, item| p.run_action(action_id, item, &args)),
+        };
         let outcome = self.apply(result);
         // The action opened a form or a prompt: remember the panel it came
         // from, so Esc there goes back to it rather than closing everything.
@@ -140,8 +167,32 @@ impl App {
             } => (*action_id, buffer.text().trim().to_string()),
             _ => return UiOutcome::Stay,
         };
+        if action_id == ACTION_SET_ALIAS {
+            let alias = crate::config::sanitize_key(&text);
+            if let Some(item) = self.results.get(self.selected)
+                && !alias.is_empty()
+            {
+                self.aliases.set(&alias, &item.payload);
+                crate::config::upsert_alias_file(&alias, &item.payload);
+            }
+            return self.apply(ActionResult::Done);
+        }
         let result = self.dispatch(|p, item| p.submit_text(action_id, item, &text));
         self.apply(result)
+    }
+
+    /// Pin the selected row to the top of the default list, or take it down.
+    fn pin_selected(&mut self, pin: bool) {
+        let Some(item) = self.results.get(self.selected) else {
+            return;
+        };
+        let key = pin_key(item);
+        self.pinned.retain(|k| *k != key);
+        if pin {
+            self.pinned.push(key);
+        }
+        crate::config::set_list_file(PINNED, &self.pinned);
+        self.apply(ActionResult::Done);
     }
 
     pub(super) fn dispatch(
@@ -178,33 +229,34 @@ impl App {
                 self.mode = Mode::Search;
                 UiOutcome::Hide
             }
+            ActionResult::Copy(text) => {
+                self.mode = Mode::Search;
+                UiOutcome::Take(text)
+            }
+            ActionResult::Choose(actions) => {
+                self.mode = Mode::Actions {
+                    actions,
+                    selected: 0,
+                };
+                UiOutcome::Stay
+            }
             ActionResult::Shell(cmd) => {
                 self.mode = Mode::Search;
-                // Launch history lives here, so clearing it never needs to
-                // reach the window.
-                // Both are answered here: App owns the history and the
-                // hidden set, so neither needs the window.
-                if cmd == ShellCommand::ClearHistory {
-                    self.clear_history();
-                    return UiOutcome::Stay;
+                // Those about what is listed are answered here; the rest need
+                // the window.
+                match cmd {
+                    ShellCommand::ClearHistory => self.clear_history(),
+                    ShellCommand::ShowHidden => self.show(Listing::Hidden),
+                    ShellCommand::ShowSources => self.show(Listing::Sources),
+                    ShellCommand::ShowManage => self.show(Listing::Manage),
+                    ShellCommand::ShowSettings => self.show(Listing::Settings),
+                    _ => return UiOutcome::Shell(cmd),
                 }
-                if cmd == ShellCommand::ShowHidden {
-                    self.show_hidden();
-                    return UiOutcome::Stay;
-                }
-                if cmd == ShellCommand::ShowSources {
-                    self.show_sources();
-                    return UiOutcome::Stay;
-                }
-                if cmd == ShellCommand::ShowManage {
-                    self.show_manage();
-                    return UiOutcome::Stay;
-                }
-                UiOutcome::Shell(cmd)
+                UiOutcome::Stay
             }
             ActionResult::Refresh => {
                 self.reload();
-                UiOutcome::Stay
+                UiOutcome::Shell(ShellCommand::Settings)
             }
             ActionResult::RequestText { prompt, action_id } => {
                 self.mode = Mode::TextInput {
@@ -274,4 +326,9 @@ impl App {
         let result = self.dispatch(|p, item| p.submit_form(action_id, item, &fields));
         self.apply(result)
     }
+}
+
+/// What a pinned row goes by in the config.
+fn pin_key(item: &ResultItem) -> String {
+    format!("{}/{}", item.plugin, item.payload)
 }

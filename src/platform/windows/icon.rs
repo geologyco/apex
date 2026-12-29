@@ -57,12 +57,13 @@ pub fn from_path(path: &str) -> Option<Icon> {
     }
 }
 
-/// One of the shell's built-in icons, e.g. the generic application or globe.
+/// One of the plain icons: the shell's own where it has one.
 pub fn stock(which: Stock) -> Option<Icon> {
     let id = match which {
-        Stock::Application | Stock::Script => SIID_APPLICATION,
+        Stock::Application => SIID_APPLICATION,
         Stock::Folder => SIID_FOLDER,
         Stock::Internet => SIID_INTERNET,
+        _ => return Some(Icon::glyph(which)),
     };
     unsafe {
         let mut info = SHSTOCKICONINFO {
@@ -98,7 +99,7 @@ pub fn app() -> Option<Icon> {
     }
 }
 
-unsafe fn from_hicon(hicon: HICON) -> Option<Icon> {
+pub unsafe fn from_hicon(hicon: HICON) -> Option<Icon> {
     unsafe {
         let mut info = ICONINFO::default();
         GetIconInfo(hicon, &mut info).ok()?;

@@ -15,7 +15,8 @@
 //!
 //! On every start the launcher loads the previous index immediately, so the
 //! first summon already has everything, and runs the helper in the
-//! background to pick up installs and removals. `Apex: Reload` runs it too.
+//! background to pick up installs and removals. So does each summon after
+//! one ([`is_stale`]), and `Apex: Reload`.
 //! The file lives beside the launch history: machine-local, rebuilt on
 //! demand, safe to delete.
 
@@ -79,6 +80,20 @@ pub fn load() -> Option<AppIndex> {
         started.elapsed()
     );
     index
+}
+
+/// Whether apps have come or gone since the index was written, by when the
+/// folders they are in last changed. For a background thread: one of those
+/// may be on a drive that is slow to answer.
+pub fn is_stale() -> bool {
+    let changed = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let Some(written) = path().and_then(|path| changed(&path)) else {
+        return true;
+    };
+    let sources = crate::config::Config::load().list_values(crate::config::SOURCES);
+    let sources = sources.iter().map(|s| crate::config::source_dir(s).into());
+    let mut folders = apps::folders().into_iter().chain(sources);
+    folders.any(|folder: PathBuf| changed(&folder).is_some_and(|at| at > written))
 }
 
 /// Read the index at `path`, all but its icons.

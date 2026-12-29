@@ -340,9 +340,6 @@ impl Plugin for Quicklinks {
     fn refresh(&mut self) {
         // Cheap and synchronous: this is one small file, unlike the app scan.
         let cfg = config::Config::load();
-        // The table is shared: reload it in place so the other plugin sees
-        // the re-read too, then rebuild the entries around the same handle.
-        self.aliases.reload(cfg.aliases_map());
         *self = Self::new(cfg.subtables(ID), self.aliases.clone());
     }
 
@@ -373,6 +370,10 @@ impl Plugin for Quicklinks {
                 .take(limit)
                 .map(|e| e.item(self.aliases.of(&e.slug), 0)),
         );
+    }
+
+    fn takes_alias(&self, payload: &str) -> bool {
+        *payload != *CREATE_PAYLOAD
     }
 
     fn arguments(&self, item: &ResultItem) -> Vec<Argument> {
@@ -417,22 +418,16 @@ impl Plugin for Quicklinks {
             });
         }
         actions.push(Action {
+            id: "copy",
+            label: "Copy Link".to_string(),
+        });
+        actions.push(Action {
             id: "edit",
             label: "Edit Quicklink\u{2026}".to_string(),
         });
         actions.push(Action {
             id: "delete",
             label: "Delete Quicklink".to_string(),
-        });
-        if let Some(alias) = self.aliases.of(&item.payload) {
-            actions.push(Action {
-                id: "remove_alias",
-                label: format!("Remove Alias \u{201c}{alias}\u{201d}"),
-            });
-        }
-        actions.push(Action {
-            id: "set_alias",
-            label: "Set Alias\u{2026}".to_string(),
         });
         actions
     }
@@ -442,6 +437,11 @@ impl Plugin for Quicklinks {
             "open" => self.run(&item.payload, args, None, false),
             "run_terminal" => self.run(&item.payload, args, Some(Window::Keep), false),
             "run_as_admin" => self.run(&item.payload, args, None, true),
+            "copy" => match self.find(&item.payload).map(|e| Template::parse(&e.link)) {
+                Some(link) if link.missing(args) => ActionResult::RequestArguments,
+                Some(link) => ActionResult::Copy(link.fill(args)),
+                None => ActionResult::Done,
+            },
             "create" => Self::form("New Quicklink", None, "create"),
             "edit" => match self.find(&item.payload) {
                 Some(e) => Self::form("Edit Quicklink", Some(e), "edit"),
@@ -458,28 +458,8 @@ impl Plugin for Quicklinks {
                 }
                 ActionResult::Done
             }
-            "set_alias" => ActionResult::RequestText {
-                prompt: format!("Alias for {}", item.title),
-                action_id: "set_alias",
-            },
-            "remove_alias" => {
-                self.aliases.remove(&item.payload);
-                config::remove_alias_file(&item.payload);
-                ActionResult::Done
-            }
             _ => ActionResult::Done,
         }
-    }
-
-    fn submit_text(&mut self, action_id: &str, item: &ResultItem, text: &str) -> ActionResult {
-        if action_id == "set_alias" {
-            let alias = config::sanitize_key(text);
-            if !alias.is_empty() {
-                self.aliases.set(&alias, &item.payload);
-                config::upsert_alias_file(&alias, &item.payload);
-            }
-        }
-        ActionResult::Done
     }
 
     fn submit_form(
@@ -592,18 +572,25 @@ mod tests {
         assert_eq!(out.first().map(|i| &*i.payload), Some("docs"));
         assert!(out[0].score >= ALIAS_BOOST);
         assert_eq!(out[0].badge.as_deref(), Some("d"));
-        // Actions: no "Create" on an existing quicklink; alias actions present.
+        // No "Create" on an existing quicklink, nor an alias on that row.
         let item = q.item_for("docs").unwrap();
-        let ids: Vec<&str> = q.actions(&item).iter().map(|a| a.id).collect();
-        assert!(!ids.contains(&"create"));
-        assert!(ids.contains(&"set_alias"));
-        assert!(ids.contains(&"remove_alias"));
-        let other = q.item_for("gh").unwrap();
-        let ids: Vec<&str> = q.actions(&other).iter().map(|a| a.id).collect();
-        assert!(
-            !ids.contains(&"remove_alias"),
-            "no alias, nothing to remove"
-        );
+        assert!(q.actions(&item).iter().all(|a| a.id != "create"));
+        assert!(q.takes_alias("docs"));
+        assert!(!q.takes_alias(CREATE_PAYLOAD));
+    }
+
+    #[test]
+    fn a_link_is_copied_with_its_arguments_filled_in() {
+        let mut q = ql(&[("gh", &[("link", "https://x.dev/{user}")])]);
+        let item = q.item_for("gh").unwrap();
+        assert!(matches!(
+            q.run_action("copy", &item, &[String::new()]),
+            ActionResult::RequestArguments
+        ));
+        let ActionResult::Copy(link) = q.run_action("copy", &item, &["a b".to_string()]) else {
+            panic!("not copied");
+        };
+        assert_eq!(link, "https://x.dev/a%20b");
     }
 
     #[test]

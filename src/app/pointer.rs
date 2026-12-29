@@ -51,9 +51,8 @@ impl App {
         }
         let Some(hit) = self.panel_hit(x, y) else {
             if y < crate::scene::INPUT_H {
-                if let Some(hit) = self.renderer.as_ref().and_then(|r| {
-                    r.hit_test_input(&self.query, self.arg_fields(), self.arg_focus(), x)
-                }) {
+                let renderer = self.renderer.as_ref();
+                if let Some(hit) = renderer.and_then(|r| r.hit_test_input(&self.frame(), x)) {
                     self.place_caret(hit, shift);
                 }
                 return UiOutcome::Stay;

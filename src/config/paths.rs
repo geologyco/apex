@@ -79,6 +79,12 @@ pub fn state_dir() -> Option<PathBuf> {
 /// Apex's folder in one of the system's base folders: the Windows variable
 /// that names it, or the XDG one with its default under the home folder.
 pub(super) fn base_dir(windows: &str, xdg: &str, fallback: &str) -> Option<PathBuf> {
+    // The tests leave the ones of whoever runs them alone, and each other's.
+    if cfg!(test) {
+        let test = std::thread::current().name()?.replace("::", "-");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
+        return Some(target.join(test).join(windows));
+    }
     let base = if cfg!(windows) {
         PathBuf::from(std::env::var_os(windows)?)
     } else {

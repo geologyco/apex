@@ -5,6 +5,9 @@
 //! input. A quicklink can ask for a terminal (`window = 'keep'` or
 //! `'close'`).
 
+use std::io::PipeReader;
+use std::process::{Child, Command, Stdio};
+
 pub use crate::config::Window;
 use crate::launch;
 
@@ -39,6 +42,32 @@ pub fn run(path: &str, args: &[String], window: Window, admin: bool) -> bool {
             false
         }
     }
+}
+
+/// A script that is running for what it prints. Dropping this ends it.
+pub struct Reading(Child);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run the script at `path` out of sight, for what it prints.
+pub fn read(path: &str) -> Option<(PipeReader, Reading)> {
+    let program = interpreter(path).filter(|i| launch::installed(i))?;
+    let argv = command(program, path, &[], Window::Hidden, false);
+    let (printed, out) = std::io::pipe().ok()?;
+    let child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(launch::folder(path))
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    Some((printed, Reading(child)))
 }
 
 fn command(program: &str, path: &str, args: &[String], window: Window, admin: bool) -> Vec<String> {

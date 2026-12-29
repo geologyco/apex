@@ -38,6 +38,11 @@ pub(super) fn draw_list(c: &mut Canvas, p: &Palette, frame: &Frame, width: f32, 
         }
     }
 
+    if results.is_empty() && seen.top < seen.bottom {
+        let left = (width - c.measure(frame.note, Font::Title)).max(0.0) / 2.0;
+        c.text(frame.note, Font::Title, &Rect { left, ..list }, p.dim);
+    }
+
     // Only what is in view: the default list can hold every installed app.
     let rows = results.iter().enumerate();
     let rows = rows.map(|(i, item)| (i, item, list_top + row_offset(sections, i) - scroll));

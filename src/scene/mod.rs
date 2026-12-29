@@ -28,6 +28,7 @@ pub use layout::*;
 use list::draw_list;
 use panel::draw_panel;
 pub use panel::{hit_test_panel, panel_band};
+pub use theme::Look;
 use theme::*;
 
 /// A box in logical DIPs.
@@ -163,6 +164,8 @@ pub struct Ink {
 
 /// Everything the renderer needs for one frame.
 pub struct Frame<'a> {
+    /// The name of the view that is open, drawn before the query.
+    pub view: Option<&'a str>,
     pub query: &'a TextField,
     /// The selected row's argument fields, drawn after the query. Empty
     /// when it takes none, or while they are out of sight.
@@ -177,9 +180,10 @@ pub struct Frame<'a> {
     /// Per row, whether it is drawn dimmed (turned off in the sources
     /// view). Shorter than `results` means the rest are not.
     pub dimmed: &'a [bool],
-    /// The verb Enter performs on a row ("Open", or "Toggle" in the sources
-    /// view), for the bottom bar.
-    pub enter_hint: &'a str,
+    /// What to say when there are no rows.
+    pub note: &'a str,
+    /// What Enter does to the selected row, in a word, for the bottom bar.
+    pub enter_hint: &'static str,
     /// How far the list is scrolled, in DIPs.
     pub scroll: f32,
     pub panel: Option<PanelView<'a>>,
@@ -232,50 +236,39 @@ pub struct Placement {
 
 pub struct Renderer {
     pub canvas: Canvas,
-    palette: &'static Palette,
-    /// Whether the compositor is providing a live blur behind the window.
-    /// When true the background is a tint over it; when false, solid.
-    translucent: bool,
-    /// Alpha of that tint, `[appearance] opacity`.
+    palette: Palette,
+    /// How opaque the background is.
     tint: f32,
 }
 
 impl Renderer {
-    /// `translucent` means the compositor is blurring behind the window, so
-    /// the background is painted as a tint at `tint` (`[appearance]
-    /// opacity`, default 0.5) over it; otherwise it is painted solid. `dark`
-    /// picks the palette.
-    pub fn new(translucent: bool, dark: bool, tint: Option<f32>) -> Result<Self, Error> {
+    pub fn new(look: &Look) -> Result<Self, Error> {
         Ok(Self {
-            canvas: Canvas::new()?,
-            palette: if dark { &DARK } else { &LIGHT },
-            translucent,
-            tint: crate::canvas::tint(tint.unwrap_or(0.5).clamp(0.0, 1.0)),
+            canvas: Canvas::new(look.font.as_deref())?,
+            palette: *look.palette(),
+            tint: if look.translucent {
+                crate::canvas::tint(look.tint)
+            } else {
+                1.0
+            },
         })
     }
 
     /// The search bar field under a click at `x` DIPs from the window's left
     /// edge, and the byte offset in it nearest to the click, for placing the
-    /// caret with the mouse. `args` and `arg_focus` are the frame's, so this
-    /// tests against the layout that was drawn.
-    pub fn hit_test_input(
-        &self,
-        query: &TextField,
-        args: &[FormEntry],
-        arg_focus: Option<usize>,
-        x: f32,
-    ) -> Option<InputHit> {
+    /// caret with the mouse. `frame` is the one that was drawn.
+    pub fn hit_test_input(&self, frame: &Frame, x: f32) -> Option<InputHit> {
         let c = &self.canvas;
-        let layout = input_layout(c, query, args);
+        let layout = input_layout(c, frame);
         for (i, &(left, right)) in layout.args.iter().enumerate() {
             if (left..right).contains(&x) {
                 let pos = hit_test_field(
                     c,
                     Font::Arg,
-                    &args[i].value,
+                    &frame.args[i].value,
                     left + ARG_PAD_X,
                     right - left - ARG_PAD_X * 2.0,
-                    arg_focus == Some(i),
+                    frame.arg_focus == Some(i),
                     x,
                 )?;
                 return Some(InputHit::Arg(i, pos));
@@ -284,10 +277,10 @@ impl Renderer {
         let pos = hit_test_field(
             c,
             Font::Input,
-            query,
-            PAD_X,
-            layout.query_right - PAD_X,
-            arg_focus.is_none(),
+            frame.query,
+            layout.query.0,
+            layout.query.1 - layout.query.0,
+            frame.arg_focus.is_none(),
             x,
         )?;
         Some(InputHit::Query(pos))
@@ -315,14 +308,14 @@ impl Renderer {
     /// Draw what of `frame` is in `band` onto the canvas, which has the rest
     /// from before.
     pub fn draw(&mut self, frame: &Frame, place: &Placement, band: Band) {
-        let p = self.palette;
+        let p = &self.palette;
         let c = &mut self.canvas;
         // The compositor's live blur shows through wherever the frame is
         // transparent; when there is one, this is the tint over it. A solid
         // fill is not faded: without a backdrop a faded one would show as a
         // darkened slab rather than a fade. The foreground fades in over it.
         let background = Color {
-            a: if self.translucent {
+            a: if self.tint < 1.0 {
                 self.tint * place.opacity
             } else {
                 1.0
@@ -347,7 +340,7 @@ impl Renderer {
         let list_top = INPUT_H + 1.0;
         let bar_top = height - BAR_H;
         if band.has(0.0, list_top) {
-            draw_input(c, p, frame, width);
+            draw_input(c, p, frame);
             c.fill(&line(INPUT_H), p.faint);
         }
         if band.has(list_top, bar_top) {

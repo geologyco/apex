@@ -30,6 +30,8 @@ pub struct Icon {
 
 enum Pixels {
     Here(Vec<u8>),
+    /// One of [`crate::glyphs`], drawn when it is needed.
+    Glyph(Stock),
     /// In this file, from this byte on. Where the hundreds of the index stay:
     /// only the few on screen are ever read.
     Stored(Arc<File>, u64),
@@ -52,12 +54,21 @@ impl Icon {
         }
     }
 
+    pub fn glyph(which: Stock) -> Self {
+        Self {
+            width: crate::glyphs::PX,
+            height: crate::glyphs::PX,
+            pixels: Pixels::Glyph(which),
+        }
+    }
+
     /// The pixels, read from disk each time for a stored icon: whatever draws
     /// it keeps them while it is on screen. Always as many as the size says,
     /// clear ones if the file no longer has them.
     pub fn bgra(&self) -> Cow<'_, [u8]> {
         match &self.pixels {
             Pixels::Here(bgra) => bgra.into(),
+            Pixels::Glyph(which) => crate::glyphs::bgra(*which).into(),
             Pixels::Stored(file, at) => {
                 let mut bgra = vec![0; (self.width * self.height * 4) as usize];
                 let mut file: &File = file;
@@ -74,13 +85,24 @@ impl Icon {
     }
 }
 
-/// The generic icons, for rows with no program of their own behind them.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// The generic icons, for rows with no picture of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Stock {
     Application,
     Folder,
     Internet,
     Script,
+    List,
+    Calculator,
+    Windows,
+    Clipboard,
+    Settings,
+    Lock,
+    Sleep,
+    LogOut,
+    Restart,
+    Power,
+    Trash,
 }
 
 /// A single search result row. One is made for every match on every keystroke,
@@ -113,7 +135,7 @@ pub struct ResultItem {
 /// plugin: an alias moved from an app to a quicklink is then gone from the
 /// app at once, instead of both carrying it until the next reload.
 ///
-/// Only memory lives here; the plugin that changes an alias also writes the
+/// Only memory lives here; the shell, which changes an alias, also writes the
 /// config file (`config::upsert_alias_file` / `remove_alias_file`), which
 /// keeps this usable in tests without touching disk.
 #[derive(Clone, Default)]
@@ -250,6 +272,10 @@ pub enum ShellCommand {
     ShowSources,
     /// List every source and its items, so entries can be turned on or off.
     ShowManage,
+    /// List apex's settings, each to be changed right there.
+    ShowSettings,
+    /// The config was read anew: take up what of it is the window's.
+    Settings,
 }
 
 /// What the UI should do after a plugin handled an action.
@@ -265,6 +291,11 @@ pub enum ActionResult {
     /// Reload every plugin from disk and return to the default list. Not
     /// recorded: reloading is not launching anything.
     Refresh,
+    /// Put this on the clipboard and hide the window. Not recorded.
+    Copy(String),
+    /// Ask which of these to do, in the actions panel. For what cannot be
+    /// undone, with the harmless one first.
+    Choose(Vec<Action>),
     /// Hand a shell-level operation up to the window. Not recorded.
     Shell(ShellCommand),
     /// Open a one-line text input (e.g. "set alias"); the entered text is
@@ -285,6 +316,11 @@ pub enum ActionResult {
     /// Enter runs the item again.
     RequestArguments,
 }
+
+/// What is shown in place of a list with nothing in it.
+pub type Note = Cow<'static, str>;
+
+pub const NO_RESULTS: Note = Cow::Borrowed("No Results");
 
 pub trait Plugin {
     /// Stable identifier, also used in the config file.
@@ -332,11 +368,49 @@ pub trait Plugin {
     /// on the UI thread.
     fn refresh(&mut self) {}
 
+    /// Whether the alias of one of this plugin's rows is for the shell to set
+    /// and remove, from the actions panel. Its payload is what the alias
+    /// points at, so that must not change.
+    fn takes_alias(&self, _payload: &str) -> bool {
+        false
+    }
+
+    /// Whether an item opens a view: a list of this plugin's own, in place of
+    /// everything, that typing filters. While one is open no other plugin is
+    /// asked for anything, so a long list costs nothing outside of it.
+    fn has_view(&self, _payload: &str) -> bool {
+        false
+    }
+
+    /// Append the rows of the view that the item `payload` opens: those that
+    /// match `q`, which may be empty (see [`Query::filter`]). They are shown
+    /// best first, and otherwise in the order given. Returns what to say when
+    /// there are none.
+    fn view(&mut self, _payload: &str, _q: &Query, _out: &mut Vec<ResultItem>) -> Note {
+        NO_RESULTS
+    }
+
+    /// The view that was open is no more, so what it showed can go.
+    fn view_closed(&mut self) {}
+
+    /// The window is about to come up. It waits for this, so anything slow
+    /// belongs on a background thread.
+    fn summoned(&mut self) {}
+
+    /// Text was put on the clipboard, by any program. Only called while the
+    /// clipboard plugin is on.
+    fn copied(&mut self, _text: &str) {}
+
     /// Inputs `item` takes before it runs, typed into fields after the
     /// query. Asked for the selected row only, each time the selection or
     /// the results change, so it must be cheap. Empty for most items.
     fn arguments(&self, _item: &ResultItem) -> Vec<Argument> {
         Vec::new()
+    }
+
+    /// What Enter does to `item`, in a word, for the bottom bar.
+    fn verb(&self, _item: &ResultItem) -> &'static str {
+        "Open"
     }
 
     /// Run the default action for `item` - the Enter key.

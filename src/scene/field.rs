@@ -9,27 +9,32 @@ pub(super) fn field_shift(caret_x: f32, avail: f32) -> f32 {
 
 /// Where the parts of the search bar go, in DIPs.
 pub(super) struct InputLayout {
-    /// Right edge of the query field, which starts at `PAD_X`.
-    pub query_right: f32,
-    /// Left and right edge of each argument field.
+    /// Left and right edge of the query field.
+    pub query: (f32, f32),
+    /// The same of each argument field.
     pub args: Vec<(f32, f32)>,
 }
 
-/// Lay out the search bar: the query, then a field per argument straight
-/// after its text. Shared by drawing and hit-testing, so a click lands on
-/// exactly what is drawn.
-pub(super) fn input_layout(c: &Canvas, query: &TextField, args: &[FormEntry]) -> InputLayout {
+/// Lay out the search bar: the name of the open view, the query, then a field
+/// per argument straight after its text. Shared by drawing and hit-testing,
+/// so a click lands on exactly what is drawn.
+pub(super) fn input_layout(c: &Canvas, frame: &Frame) -> InputLayout {
+    let Frame { query, args, .. } = *frame;
+    let left = PAD_X
+        + frame
+            .view
+            .map_or(0.0, |name| view_width(c, name) + ARG_LEAD);
     let right = WINDOW_WIDTH - PAD_X;
     if args.is_empty() {
         return InputLayout {
-            query_right: right,
+            query: (left, right),
             args: Vec::new(),
         };
     }
     // Room for the caret just past the text, as `draw_field` places it.
     let caret_room = CARET_W + 1.0;
     let n = args.len() as f32;
-    let room = right - PAD_X - ARG_MIN_QUERY_W - ARG_LEAD - ARG_GAP * (n - 1.0);
+    let room = right - left - ARG_MIN_QUERY_W - ARG_LEAD - ARG_GAP * (n - 1.0);
     let cap = (room / n).min(ARG_MAX_W);
     let widths: Vec<f32> = args
         .iter()
@@ -40,7 +45,7 @@ pub(super) fn input_layout(c: &Canvas, query: &TextField, args: &[FormEntry]) ->
         })
         .collect();
     let fields_w = widths.iter().sum::<f32>() + ARG_GAP * (n - 1.0);
-    let wanted = PAD_X + c.measure(query.text(), Font::Input) + caret_room;
+    let wanted = left + c.measure(query.text(), Font::Input) + caret_room;
     let query_right = wanted.min(right - fields_w - ARG_LEAD);
     let mut x = query_right + ARG_LEAD;
     let spans = widths
@@ -52,9 +57,13 @@ pub(super) fn input_layout(c: &Canvas, query: &TextField, args: &[FormEntry]) ->
         })
         .collect();
     InputLayout {
-        query_right,
+        query: (left, query_right),
         args: spans,
     }
+}
+
+fn view_width(c: &Canvas, name: &str) -> f32 {
+    c.measure(name, Font::Arg) + ARG_PAD_X * 2.0
 }
 
 /// The byte offset in `field` nearest to `x`, for a field that
@@ -155,9 +164,9 @@ pub(super) fn draw_field(
     c.unclip();
 }
 
-/// The search bar: the query, or its placeholder, then the selected row's
-/// argument fields.
-pub(super) fn draw_input(c: &mut Canvas, p: &Palette, frame: &Frame, width: f32) {
+/// The search bar: the name of the open view, the query, or its placeholder,
+/// then the selected row's argument fields.
+pub(super) fn draw_input(c: &mut Canvas, p: &Palette, frame: &Frame) {
     let Frame {
         query,
         args,
@@ -165,16 +174,35 @@ pub(super) fn draw_input(c: &mut Canvas, p: &Palette, frame: &Frame, width: f32)
         caret_visible,
         ..
     } = *frame;
+    let layout = input_layout(c, frame);
     let bar = Rect {
-        left: PAD_X,
+        left: layout.query.0,
         top: 0.0,
-        right: width - PAD_X,
+        right: layout.query.1,
         bottom: INPUT_H,
     };
-    if query.is_empty() && args.is_empty() {
-        c.text("Search apps and commands…", Font::Input, &bar, p.dim);
+    if let Some(name) = frame.view {
+        let top = (INPUT_H - ARG_H) / 2.0;
+        let tag = Rect {
+            left: PAD_X,
+            top,
+            right: PAD_X + view_width(c, name),
+            bottom: top + ARG_H,
+        };
+        c.fill_round(&tag, ARG_RADIUS, p.badge_bg);
+        let text = Rect {
+            left: tag.left + ARG_PAD_X,
+            ..tag
+        };
+        c.text(name, Font::Arg, &text, p.text);
     }
-    let layout = input_layout(c, query, args);
+    if query.is_empty() && args.is_empty() {
+        let hint = match frame.view {
+            Some(_) => "Search…",
+            None => "Search apps and commands…",
+        };
+        c.text(hint, Font::Input, &bar, p.dim);
+    }
     // No caret anywhere while a panel has the keyboard.
     let typing = frame.panel.is_none();
     draw_field(
@@ -182,10 +210,7 @@ pub(super) fn draw_input(c: &mut Canvas, p: &Palette, frame: &Frame, width: f32)
         p,
         query,
         Font::Input,
-        &Rect {
-            right: layout.query_right,
-            ..bar
-        },
+        &bar,
         (typing && arg_focus.is_none()).then_some(Focus {
             caret_visible,
             caret_half: 12.0,

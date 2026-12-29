@@ -57,7 +57,7 @@ impl App {
     /// rather than running them, so there nothing takes arguments.
     pub(super) fn sync_args(&mut self) {
         let item = match self.listing {
-            Listing::Manage => None,
+            Listing::Manage | Listing::Settings => None,
             _ => self.results.get(self.selected),
         };
         let specs = item
@@ -92,16 +92,37 @@ impl App {
         self.results.clear();
         self.sections.clear();
         self.dimmed.clear();
+        self.note = NO_RESULTS;
         self.selected = 0;
         self.scroll = 0.0;
         let now = frecency::now();
 
         // Typing leaves the hidden-entry view: it is a list to review, not
         // something to search within.
-        if !self.query.is_empty() {
+        let review = matches!(
+            self.listing,
+            Listing::Hidden | Listing::Sources | Listing::Manage
+        );
+        if !self.query.is_empty() && review {
             self.listing = Listing::Normal;
         }
-        match self.listing {
+        match &self.listing {
+            Listing::View {
+                plugin, payload, ..
+            } => {
+                let query = Query::new(self.query.text());
+                if let Some(p) = self.plugins.iter_mut().find(|p| p.id() == *plugin) {
+                    self.note = p.view(payload, &query, &mut self.results);
+                }
+                self.results
+                    .sort_by_key(|item| std::cmp::Reverse(item.score));
+                self.results.truncate(MAX_RESULTS);
+                return;
+            }
+            Listing::Settings => {
+                self.fill_settings();
+                return;
+            }
             Listing::Hidden => {
                 self.fill_hidden();
                 return;
@@ -142,21 +163,35 @@ impl App {
         self.results.truncate(MAX_RESULTS);
     }
 
-    /// Build the default list for an empty query: "Suggestions" from launch
-    /// history, then "Commands" holding everything else.
+    /// Build the default list for an empty query: what is pinned, then
+    /// "Suggestions" from launch history, then "Commands" holding everything
+    /// else.
     ///
     /// Suggestions is omitted entirely on a fresh install, or after the
     /// history is cleared - an empty heading is worse than no heading.
     /// Payloads whose plugin is gone, or whose target no longer exists, are
     /// skipped.
     pub(super) fn fill_default(&mut self, now: u64) {
+        for (plugin_id, payload) in self.pinned.iter().filter_map(|k| k.split_once('/')) {
+            let plugin = self.plugins.iter_mut().find(|p| p.id() == plugin_id);
+            if !self.hidden.has(plugin_id, payload)
+                && let Some(item) = plugin.and_then(|p| p.item_for(payload))
+            {
+                self.results.push(item);
+            }
+        }
+        let pinned = self.results.len();
+        if pinned > 0 {
+            self.sections.push((0, PINNED_TITLE.into()));
+        }
         // Take more than needed and stop at the cap: hidden entries are
         // skipped, and they should not eat suggestion slots.
         for (plugin_id, payload) in self.frecency.top(MAX_RESULTS, now) {
-            if self.results.len() == MAX_SUGGESTIONS {
+            if self.results.len() == pinned + MAX_SUGGESTIONS {
                 break;
             }
-            if self.hidden.has(plugin_id, payload) {
+            let shown = |i: &ResultItem| i.plugin == plugin_id && *i.payload == *payload;
+            if self.hidden.has(plugin_id, payload) || self.results.iter().any(shown) {
                 continue;
             }
             let Some(p) = self.plugins.iter_mut().find(|p| p.id() == plugin_id) else {
@@ -166,8 +201,8 @@ impl App {
                 self.results.push(item);
             }
         }
-        if !self.results.is_empty() {
-            self.sections.push((0, SUGGESTIONS.into()));
+        if self.results.len() > pinned {
+            self.sections.push((pinned, SUGGESTIONS.into()));
         }
 
         // Everything else, in each plugin's own order. `browse` skips
@@ -279,34 +314,71 @@ impl App {
         self.sync_args();
     }
 
-    /// Switch to the hidden-entry listing.
-    pub fn show_hidden(&mut self) {
-        self.listing = Listing::Hidden;
+    /// Switch to another listing.
+    pub fn show(&mut self, listing: Listing) {
+        self.listing = listing;
         self.query.clear();
         self.refresh_results();
     }
 
-    /// Switch to the source-folder listing.
-    pub fn show_sources(&mut self) {
-        self.listing = Listing::Sources;
+    /// Show the view that the selected row opens. False when it opens none.
+    pub(super) fn open_view(&mut self) -> bool {
+        let Some(item) = self.results.get(self.selected) else {
+            return false;
+        };
+        let mut plugins = self.plugins.iter();
+        if self.listing != Listing::Normal
+            || !plugins.any(|p| p.id() == item.plugin && p.has_view(&item.payload))
+        {
+            return false;
+        }
+        self.listing = Listing::View {
+            plugin: item.plugin,
+            payload: item.payload.clone(),
+            title: item.title.clone(),
+        };
+        self.record_launch();
+        self.mode = Mode::Search;
         self.query.clear();
         self.refresh_results();
+        true
     }
 
-    /// What Enter does to a row, for the bottom bar's hint.
-    pub fn enter_hint(&self) -> &'static str {
-        if self.listing == Listing::Manage {
-            "Toggle"
-        } else {
-            "Open"
+    /// Esc in a view, or Backspace with nothing left to delete: back to the
+    /// default list. False when no view is open.
+    pub(super) fn leave_view(&mut self) -> bool {
+        if !matches!(self.listing, Listing::View { .. } | Listing::Settings) {
+            return false;
+        }
+        self.leave_listing();
+        self.query.clear();
+        self.refresh_results();
+        true
+    }
+
+    /// Back to the normal listing, whichever this is.
+    pub(super) fn leave_listing(&mut self) {
+        let left = std::mem::replace(&mut self.listing, Listing::Normal);
+        if let Listing::View { plugin, .. } = left
+            && let Some(p) = self.plugins.iter_mut().find(|p| p.id() == plugin)
+        {
+            p.view_closed();
         }
     }
 
-    /// Switch to the sources view: every source and its items.
-    pub fn show_manage(&mut self) {
-        self.listing = Listing::Manage;
-        self.query.clear();
-        self.refresh_results();
+    /// What Enter does to the selected row, for the bottom bar.
+    pub(super) fn enter_hint(&self) -> &'static str {
+        match self.listing {
+            Listing::Manage => return "Toggle",
+            Listing::Settings => return "Change",
+            _ => {}
+        }
+        let item = self.results.get(self.selected);
+        item.and_then(|item| {
+            let plugin = self.plugins.iter().find(|p| p.id() == item.plugin)?;
+            Some(plugin.verb(item))
+        })
+        .unwrap_or("Open")
     }
 
     /// List every source apex draws from, each as a section of its items,
@@ -315,7 +387,7 @@ impl App {
     pub(super) fn fill_manage(&mut self) {
         let folders = crate::config::Config::load().list_values(crate::config::SOURCES);
         let mut groups: Vec<(Cow<'static, str>, Vec<ResultItem>)> = Vec::new();
-        let first = ["commands", "quicklinks"];
+        let first = ["commands", "quicklinks", "scripts"];
         for id in first {
             if let Some(p) = self.plugins.iter_mut().find(|p| p.id() == id) {
                 let mut items = Vec::new();

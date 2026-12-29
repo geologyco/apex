@@ -1,5 +1,5 @@
-# Apex configuration. "Apex: Reload" picks up most changes; those to [general],
-# [plugins] and the backdrop need "Apex: Restart".
+# Apex configuration. "Apex: Settings" changes the most common of these, and
+# "Apex: Reload" picks up what you change here.
 
 [general]
 # Start apex when you log in. This writes ~/.config/autostart/apex.desktop; a
@@ -16,31 +16,5 @@ theme = "system"
 opacity = 0.5
 # Fade the window in when summoned.
 animation = false
-
-[plugins]
-# Set to false to turn a plugin off entirely.
-search = true
-quicklinks = true
-scripts = true
-commands = true
-
-# Quicklinks open a link, folder or program by name. Create and edit them from
-# inside apex with Ctrl+K, or by hand:
-#
-#   [quicklinks.github]
-#   name = 'Search GitHub'
-#   link = 'https://github.com/search?q={argument name="query"}'
-#   open_with = 'firefox'       # optional; defaults to the system handler
-#
-# A link to a script (.sh, .py or .ps1) runs it, passing what follows its path
-# as arguments; window = 'keep' or 'close' runs it in a terminal.
-
-# Extra folders of programs and scripts to list, scanned one level deep:
-#
-#   [sources]
-#   1 = '~/Applications'
-
-# Folders of scripts, each script a command. Listing any replaces the default:
-#
-#   [scripts]
-#   1 = '~/dotfiles/linux/scripts/apex'
+# The desktop's own font, unless you name one.
+# font = "Inter"

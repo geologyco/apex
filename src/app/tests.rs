@@ -2,7 +2,13 @@ use super::*;
 use crate::fuzzy::Query;
 
 fn app() -> App {
-    App::new(Vec::new(), &crate::config::Config::from_text(""))
+    App::bare(&Config::from_text(""))
+}
+
+fn with(plugin: impl Plugin + 'static) -> App {
+    let mut a = app();
+    a.plugins.push(Box::new(plugin));
+    a
 }
 
 fn row(plugin: &'static str) -> ResultItem {
@@ -87,10 +93,10 @@ fn actions_open_for_rows_that_no_plugin_owns() {
 #[test]
 fn the_offered_action_follows_the_listing() {
     for (listing, expected) in [
-        (Listing::Normal, ACTION_HIDE),
+        (Listing::Normal, ACTION_PIN),
         (Listing::Hidden, ACTION_UNHIDE),
         (Listing::Sources, ACTION_REMOVE_SOURCE),
-        (Listing::Manage, ACTION_TOGGLE),
+        (Listing::Manage, ACTION_ENTER),
     ] {
         let mut a = app();
         a.listing = listing;
@@ -166,12 +172,9 @@ impl Plugin for Stub {
 
 #[test]
 fn sources_view_catalogues_each_plugin_and_marks_hidden_rows_off() {
-    let mut a = App::new(
-        vec![Box::new(Stub) as Box<dyn Plugin>],
-        &crate::config::Config::from_text(""),
-    );
+    let mut a = with(Stub);
     a.hidden.set("stub", "beta", true);
-    a.show_manage();
+    a.show(Listing::Manage);
     assert!(a.listing == Listing::Manage);
     assert_eq!(a.results.len(), 2, "every catalogued item, hidden or not");
     assert_eq!(a.sections.len(), 1);
@@ -186,7 +189,7 @@ fn sources_view_catalogues_each_plugin_and_marks_hidden_rows_off() {
     assert!(a.open_actions());
     match &a.mode {
         Mode::Actions { actions, .. } => {
-            assert_eq!(actions[0].id, ACTION_TOGGLE);
+            assert_eq!(actions[0].id, ACTION_ENTER);
             assert_eq!(actions[0].label, "Turn On");
             assert_eq!(actions[1].label, "Turn Off All in stub");
             assert_eq!(actions[2].label, "Turn On All in stub");
@@ -197,10 +200,7 @@ fn sources_view_catalogues_each_plugin_and_marks_hidden_rows_off() {
 
 #[test]
 fn esc_in_a_prompt_returns_to_the_actions_panel_it_came_from() {
-    let mut a = App::new(
-        vec![Box::new(Stub) as Box<dyn Plugin>],
-        &crate::config::Config::from_text(""),
-    );
+    let mut a = with(Stub);
     a.results.push(row("stub"));
     // Ctrl+K, run the action, prompt opens.
     assert!(a.open_actions());
@@ -210,7 +210,8 @@ fn esc_in_a_prompt_returns_to_the_actions_panel_it_came_from() {
     a.close_panel();
     match &a.mode {
         Mode::Actions { actions, selected } => {
-            assert_eq!(actions.len(), 2, "plugin action plus Hide from Apex");
+            let ids: Vec<&str> = actions.iter().map(|a| a.id).collect();
+            assert_eq!(ids, ["prompt", ACTION_PIN, ACTION_HIDE]);
             assert_eq!(*selected, 0);
         }
         _ => panic!("expected to return to the actions panel"),
@@ -279,11 +280,8 @@ fn the_recovery_commands_cannot_be_turned_off() {
 
 #[test]
 fn dismissing_the_window_leaves_the_sources_view() {
-    let mut a = App::new(
-        vec![Box::new(Stub) as Box<dyn Plugin>],
-        &crate::config::Config::from_text(""),
-    );
-    a.show_manage();
+    let mut a = with(Stub);
+    a.show(Listing::Manage);
     assert!(a.listing == Listing::Manage);
     // What hide() calls: the next summon must open on the default list,
     // where Enter launches rather than toggles.
@@ -373,10 +371,7 @@ fn argy() -> (App, Runs) {
     let plugin = Argy {
         runs: std::rc::Rc::clone(&runs),
     };
-    let a = App::new(
-        vec![Box::new(plugin) as Box<dyn Plugin>],
-        &crate::config::Config::from_text(""),
-    );
+    let a = with(plugin);
     (a, runs)
 }
 
@@ -612,7 +607,7 @@ fn the_fields_stay_out_of_sight_while_browsing() {
     assert!(a.tab(false));
     assert_eq!(arg_texts(&a), [""]);
     // The sources view toggles rows, so nothing there takes arguments.
-    a.show_manage();
+    a.show(Listing::Manage);
     assert!(!a.tab(false));
 }
 
@@ -715,10 +710,7 @@ impl Plugin for Live {
 #[test]
 fn when_the_list_changes_the_selected_row_stays_selected() {
     let rows = std::rc::Rc::new(std::cell::RefCell::new(vec!["b", "c"]));
-    let mut a = App::new(
-        vec![Box::new(Live(rows.clone())) as Box<dyn Plugin>],
-        &crate::config::Config::from_text(""),
-    );
+    let mut a = with(Live(rows.clone()));
     let selected = |a: &App| a.results[a.selected].payload.to_string();
     a.refresh_on_show();
     // Except at the top, where the best match belongs.
@@ -738,4 +730,219 @@ fn when_the_list_changes_the_selected_row_stays_selected() {
     rows.borrow_mut().clear();
     a.list_changed();
     assert_eq!(selected(&a), "b");
+}
+
+/// A plugin with a view, a row that asks first, and one that copies.
+#[derive(Default)]
+struct Viewy {
+    closed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Plugin for Viewy {
+    fn id(&self) -> &'static str {
+        "viewy"
+    }
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
+        for name in ["fruit", "wipe", "copy"] {
+            if q.filter(&crate::fuzzy::Target::new(name)).is_some() {
+                out.extend(self.item_for(name));
+            }
+        }
+    }
+    fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
+        let mut r = row("viewy");
+        r.title = payload.into();
+        r.payload = payload.into();
+        r.badge = (payload == "fruit").then(|| "f".into());
+        Some(r)
+    }
+    fn browse(&mut self, _limit: usize, out: &mut Vec<ResultItem>) {
+        for name in ["fruit", "wipe", "copy"] {
+            if !out.iter().any(|i| &*i.payload == name) {
+                out.extend(self.item_for(name));
+            }
+        }
+    }
+    fn takes_alias(&self, _payload: &str) -> bool {
+        true
+    }
+    fn has_view(&self, payload: &str) -> bool {
+        payload == "fruit"
+    }
+    fn view(&mut self, _payload: &str, q: &Query, out: &mut Vec<ResultItem>) -> Note {
+        for name in ["pear", "apple", "peach"] {
+            if q.filter(&crate::fuzzy::Target::new(name)).is_some() {
+                out.extend(self.item_for(name));
+            }
+        }
+        "no fruit".into()
+    }
+    fn view_closed(&mut self) {
+        self.closed.set(self.closed.get() + 1);
+    }
+    fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
+        match &*item.payload {
+            "wipe" => ActionResult::Choose(vec![
+                Action {
+                    id: "cancel",
+                    label: "Cancel".into(),
+                },
+                Action {
+                    id: "wipe",
+                    label: "Wipe".into(),
+                },
+            ]),
+            name => ActionResult::Copy(name.to_string()),
+        }
+    }
+    fn run_action(&mut self, id: &str, _item: &ResultItem, _args: &[String]) -> ActionResult {
+        match id {
+            "wipe" => ActionResult::Dismiss,
+            _ => ActionResult::Done,
+        }
+    }
+}
+
+fn payloads(a: &App) -> Vec<&str> {
+    a.results.iter().map(|i| &*i.payload).collect()
+}
+
+#[test]
+fn a_view_is_a_list_of_its_own_until_it_is_left() {
+    let plugin = Viewy::default();
+    let closed = plugin.closed.clone();
+    let mut a = with(plugin);
+    type_text(&mut a, "fru");
+    assert_eq!(a.activate_selected(), UiOutcome::Stay);
+    // In the order the plugin gave, and named in the search bar.
+    assert_eq!(payloads(&a), ["pear", "apple", "peach"]);
+    assert_eq!(a.frame().view, Some("fruit"));
+    assert_eq!(a.query.text(), "");
+    // Typing filters it, and asks for nothing else.
+    type_text(&mut a, "pea");
+    assert_eq!(payloads(&a), ["pear", "peach"]);
+    type_text(&mut a, "x");
+    assert!(payloads(&a).is_empty());
+    assert_eq!(a.frame().note, "no fruit");
+    // Esc: back to the default list, and once more to dismiss.
+    assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Stay);
+    assert_eq!(a.frame().view, None);
+    // What was opened last is among the suggestions now.
+    assert_eq!(payloads(&a), ["fruit", "wipe", "copy"]);
+    assert_eq!(a.sections[0], (0, SUGGESTIONS.into()));
+    assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Hide);
+    assert_eq!(closed.get(), 1);
+
+    // Its alias and Space open it too, and Backspace with nothing left to
+    // delete leaves it, as does hiding the window.
+    type_text(&mut a, "f ");
+    assert_eq!(a.frame().view, Some("fruit"));
+    a.edit(Edit::Backspace { word: false });
+    assert_eq!(a.frame().view, None);
+    type_text(&mut a, "f ");
+    a.clear_query();
+    assert_eq!(a.frame().view, None);
+    assert_eq!(closed.get(), 3);
+
+    // From the actions panel, whose first entry is what Enter does.
+    type_text(&mut a, "fruit");
+    assert!(a.open_actions());
+    assert_eq!(a.run_panel_action(), UiOutcome::Stay);
+    assert_eq!(a.frame().view, Some("fruit"));
+    // Its rows are fleeting: nothing to pin, hide or name.
+    assert!(!a.open_actions());
+}
+
+#[test]
+fn a_row_can_copy_or_ask_first() {
+    let mut a = with(Viewy::default());
+    type_text(&mut a, "copy");
+    assert_eq!(a.activate_selected(), UiOutcome::Take("copy".to_string()));
+    a.clear_query();
+    type_text(&mut a, "wipe");
+    // Enter twice is a habit, and gets out of it again.
+    assert_eq!(a.key(Key::Enter, false, false), UiOutcome::Stay);
+    assert!(matches!(&a.mode, Mode::Actions { actions, .. } if actions.len() == 2));
+    assert_eq!(a.key(Key::Enter, false, false), UiOutcome::Stay);
+    assert!(matches!(a.mode, Mode::Search));
+    a.key(Key::Enter, false, false);
+    a.key(Key::Down, false, false);
+    assert_eq!(a.key(Key::Enter, false, false), UiOutcome::Hide);
+}
+
+#[test]
+fn what_is_pinned_and_named_is_kept_in_the_config() {
+    if let Some(path) = crate::config::config_path() {
+        let _ = std::fs::remove_file(path);
+    }
+    let mut a = with(Viewy::default());
+    a.refresh_on_show();
+    let pick = |a: &mut App, action: &str| {
+        assert!(a.open_actions());
+        let Mode::Actions { actions, selected } = &mut a.mode else {
+            panic!("no panel");
+        };
+        *selected = actions.iter().position(|x| x.id == action).expect(action);
+        a.run_panel_action()
+    };
+    // Pinned: on top under a heading of its own, and nowhere else.
+    a.move_selection(2);
+    pick(&mut a, ACTION_PIN);
+    assert_eq!(payloads(&a), ["copy", "fruit", "wipe"]);
+    assert_eq!(a.sections[0], (0, PINNED_TITLE.into()));
+    assert_eq!(a.sections[1], (1, COMMANDS.into()));
+    assert_eq!(Config::load().list_values(PINNED), ["viewy/copy"]);
+    // Named: an alias in the form the config can hold.
+    let copy = a.results.iter().position(|i| &*i.payload == "copy");
+    a.selected = copy.unwrap();
+    pick(&mut a, ACTION_SET_ALIAS);
+    type_text(&mut a, "My C");
+    a.submit_text_input();
+    assert_eq!(a.aliases.of("copy").as_deref(), Some("my-c"));
+    assert_eq!(Config::load().aliases_map()["my-c"], "copy");
+    pick(&mut a, ACTION_REMOVE_ALIAS);
+    assert_eq!(a.aliases.of("copy"), None);
+    assert!(Config::load().aliases_map().is_empty());
+    pick(&mut a, ACTION_UNPIN);
+    assert_eq!(payloads(&a), ["fruit", "wipe", "copy"]);
+    assert!(Config::load().list_values(PINNED).is_empty());
+}
+
+#[test]
+fn a_setting_is_changed_in_its_view_and_holds_at_once() {
+    if let Some(path) = crate::config::config_path() {
+        let _ = std::fs::remove_file(path);
+    }
+    let config = "[plugins]\nsearch = false\nscripts = false\n";
+    let mut a = App::new(&Config::from_text(config));
+    let ids = |a: &App| a.plugins.iter().map(|p| p.id()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&a),
+        ["quicklinks", "windows", "system", "calculator", "commands"]
+    );
+    assert!(!a.watches_clipboard());
+    type_text(&mut a, "settings");
+    assert_eq!(a.activate_selected(), UiOutcome::Stay);
+    assert_eq!(a.frame().view, Some("Settings"));
+    // To the one meant, by typing, and on to its next value.
+    let change = |a: &mut App, name: &str| {
+        a.query.clear();
+        type_text(a, name);
+        let changed = a.activate_selected();
+        assert_eq!(changed, UiOutcome::Shell(ShellCommand::Settings));
+    };
+    change(&mut a, "theme");
+    assert_eq!(a.results[0].subtitle, "Dark");
+    assert_eq!(a.forced_dark, Some(true));
+    assert_eq!(Config::load().string("appearance", "theme"), Some("dark"));
+    // There is no file with those two off, so they are back on.
+    change(&mut a, "clipboard");
+    assert!(a.watches_clipboard());
+    change(&mut a, "calculator");
+    assert!(!ids(&a).contains(&"calculator"));
+    change(&mut a, "calculator");
+    assert!(ids(&a).contains(&"calculator"));
+    // Out by Esc, like any view.
+    assert_eq!(a.key(Key::Escape, false, false), UiOutcome::Stay);
+    assert!(a.listing == Listing::Normal);
 }

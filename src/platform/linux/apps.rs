@@ -29,6 +29,12 @@ pub fn data_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folders that change when an app comes or goes.
+pub fn folders() -> Vec<PathBuf> {
+    let dirs = data_dirs().into_iter();
+    dirs.map(|dir| dir.join("applications")).collect()
+}
+
 /// Every `.desktop` file, by id. An id found in an earlier folder wins, even
 /// when all its file does is hide the app.
 fn files() -> Vec<(String, PathBuf)> {
@@ -51,8 +57,8 @@ fn files() -> Vec<(String, PathBuf)> {
         }
     }
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    for dir in data_dirs() {
-        scan(&dir.join("applications"), "", &mut seen, &mut out);
+    for dir in folders() {
+        scan(&dir, "", &mut seen, &mut out);
     }
     out
 }
@@ -215,10 +221,17 @@ pub fn launch_as_admin(_app_id: &str) -> bool {
     false
 }
 
+/// The file an entry came from.
+pub fn file(app_id: &str) -> Option<String> {
+    if app_id.starts_with('/') {
+        return Some(app_id.to_string());
+    }
+    find(app_id)?.to_str().map(str::to_string)
+}
+
 /// Show where an entry came from.
 pub fn reveal(app_id: &str) -> bool {
-    let file = find(app_id).unwrap_or_else(|| app_id.into());
-    launch::reveal(&file.to_string_lossy())
+    file(app_id).is_some_and(|file| launch::reveal(&file))
 }
 
 #[cfg(test)]

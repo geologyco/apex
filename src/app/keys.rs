@@ -41,9 +41,10 @@ impl App {
 
         let page = crate::scene::MAX_VISIBLE_ROWS as i32;
         match (&self.mode, key) {
-            // Out of an argument field first; Esc in the query dismisses.
+            // Out of an argument field first, then out of a view; Esc in the
+            // query dismisses.
             (Mode::Search, Key::Escape) => {
-                if !self.leave_args() {
+                if !self.leave_args() && !self.leave_view() {
                     return UiOutcome::Hide;
                 }
             }

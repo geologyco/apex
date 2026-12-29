@@ -13,6 +13,7 @@
 //! user even though apex is elevated, unless run as administrator on
 //! purpose.
 
+use std::io::PipeReader;
 use std::path::Path;
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -22,6 +23,7 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 pub use crate::config::Window;
+pub use crate::launch::Reading;
 use crate::launch::{self, Show};
 
 /// Which interpreter a script needs.
@@ -72,6 +74,16 @@ pub fn run(path: &str, args: &[String], window: Window, admin: bool) -> bool {
         (None, false) => launch::open(path, None),
         (None, true) => launch::open_as_admin(path),
     }
+}
+
+/// Run the script at `path` out of sight, as the signed-in user, for what it
+/// prints.
+pub fn read(path: &str) -> Option<(PipeReader, Reading)> {
+    let kind = kind(path)?;
+    // Python's windowless build is not sure to print.
+    let interpreter = interpreter(kind, Window::Close)?;
+    let c = command(kind, &interpreter, path, &[], Window::Hidden);
+    launch::read(&c.program, &c.args, &c.dir)
 }
 
 /// A program to start, and how.
@@ -262,7 +274,7 @@ fn python(window: Window) -> Option<String> {
     on_path(launcher).or_else(|| on_path(plain))
 }
 
-fn system32(file: &str) -> String {
+pub fn system32(file: &str) -> String {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     format!(r"{root}\System32\{file}")
 }
