@@ -21,22 +21,28 @@ impl Instance {
     pub fn first(dir: &Path, quiet: bool) -> Result<Option<Self>, Box<dyn Error>> {
         let socket = dir.join("apex.sock");
         let lock = File::create(dir.join("apex.lock"))?;
-        if lock.try_lock().is_err() {
-            // Only just started, it may not be listening yet.
-            for _ in 0..200 {
-                if quiet || UnixStream::connect(&socket).is_ok() {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(10));
+        // One that only just started may not be listening yet, and one that is
+        // ending may still have the lock.
+        for tries in 0..200 {
+            if lock.try_lock().is_ok() {
+                let _ = std::fs::remove_file(&socket);
+                return Ok(Some(Self {
+                    listener: UnixListener::bind(&socket)?,
+                    socket,
+                    _lock: lock,
+                }));
             }
-            return Err("the apex that is running does not answer".into());
+            let stays = if quiet {
+                tries == 50
+            } else {
+                UnixStream::connect(&socket).is_ok()
+            };
+            if stays {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = std::fs::remove_file(&socket);
-        Ok(Some(Self {
-            listener: UnixListener::bind(&socket)?,
-            socket,
-            _lock: lock,
-        }))
+        Err("the apex that is running does not answer".into())
     }
 }
 
@@ -62,7 +68,16 @@ mod tests {
         assert!(Instance::first(&dir, false).unwrap().is_none());
         assert!(first.listener.accept().is_ok());
         drop(first);
-        assert!(Instance::first(&dir, false).unwrap().is_some());
+        for quiet in [false, true] {
+            let ending = File::create(dir.join("apex.lock")).unwrap();
+            ending.lock().unwrap();
+            let end = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(ending);
+            });
+            assert!(Instance::first(&dir, quiet).unwrap().is_some());
+            end.join().unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
