@@ -223,7 +223,7 @@ fn scan_source(dir: &str, out: &mut Vec<IndexedApp>) {
     let mut found = 0usize;
     for entry in listing.flatten() {
         let path = entry.path();
-        if !path.is_file() || !apps::is_launchable(&path) {
+        if !apps::is_launchable(&path) {
             continue;
         }
         let (Some(name), Some(full)) = (path.file_stem().and_then(|s| s.to_str()), path.to_str())

@@ -246,8 +246,8 @@ fn folder_membership_is_one_level_deep() {
     assert!(!in_folder("/opt/sub/y", "/opt"));
     assert!(!in_folder("/optical/x", "/opt"));
     assert!(!in_folder("/opt", "/opt"));
-    // Names that differ in case are two folders here.
-    assert!(!in_folder("/OPT/x", "/opt"));
+    // Whether names that differ in case are two folders is up to the system.
+    assert_eq!(in_folder("/OPT/x", "/opt"), same_path("/OPT", "/opt"));
     assert_eq!(folder_name("/home/me/Tools"), "Tools");
 }
 

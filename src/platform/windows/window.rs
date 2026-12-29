@@ -259,15 +259,16 @@ unsafe fn read_config(hwnd: HWND, config: &crate::config::Config) {
             remove_tray(hwnd);
         }
 
-        HOOK_MODS.store(config.hotkey_mods, Relaxed);
-        HOOK_VK.store(config.hotkey_vk, Relaxed);
+        let (mods, key) = config.hotkey;
+        HOOK_MODS.store(mods, Relaxed);
+        HOOK_VK.store(key, Relaxed);
         // Belt-and-suspenders: UIPI skips our hook while an elevated window
         // (e.g. Task Manager) has focus, but registered hotkeys still fire.
         // In the normal case the hook swallows the chord before hotkey
         // matching runs, so both never fire together. Non-fatal if taken.
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-        let mods = HOT_KEY_MODIFIERS(config.hotkey_mods) | MOD_NOREPEAT;
-        if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, config.hotkey_vk).is_err() {
+        let mods = HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT;
+        if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, key).is_err() {
             crate::dlog!("RegisterHotKey fallback unavailable (combo in use elsewhere)");
         }
 

@@ -1,0 +1,30 @@
+# Apex configuration. "Apex: Settings" changes the most common of these, and
+# "Apex: Reload" picks up what you change here.
+
+[general]
+# Start apex when you log in, by a file in ~/Library/LaunchAgents.
+start_on_startup = false
+# Show an icon in the menu bar (with a menu for Open / Reload / Config / Quit).
+tray_icon = true
+# Give a quicklink the icon of its website. Apex fetches each once, from that
+# website, and uses the network for nothing else.
+website_icons = true
+
+[appearance]
+# "acrylic" blurs whatever is behind the window, live. "none" paints the window
+# solid.
+backdrop = "acrylic"
+# "system" follows the light/dark setting of the Mac; "dark" or "light" pins one.
+theme = "system"
+# How strong the tint over the blur is: 0.0 (clear) to 1.0 (solid).
+opacity = 0.5
+# Fade the window in when summoned. An instant one feels snappier.
+animation = false
+# The system's own font, unless you name another.
+# font = "Inter"
+
+[hotkey]
+# Modifiers joined with '+': cmd, option, ctrl, shift. "none" for the bare key.
+modifiers = "option"
+# a-z, 0-9, f1-f20, space, escape, tab, grave or enter.
+key = "space"

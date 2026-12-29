@@ -17,10 +17,10 @@ fn parse_mods(s: &str) -> Option<u32> {
     let mut mods = 0u32;
     for part in s.split('+') {
         mods |= match part.trim() {
-            "alt" => 0x1,
+            "alt" | "option" | "opt" => 0x1,
             "ctrl" | "control" => 0x2,
             "shift" => 0x4,
-            "win" | "super" => 0x8,
+            "win" | "super" | "cmd" | "command" => 0x8,
             _ => return None,
         };
     }
@@ -71,6 +71,7 @@ mod tests {
         assert_eq!(parse_mods("ctrl"), Some(0x2));
         assert_eq!(parse_mods("Ctrl+Shift"), Some(0x6));
         assert_eq!(parse_mods("win+alt"), Some(0x9));
+        assert_eq!(parse_mods("Cmd + Option"), Some(0x9));
         assert_eq!(parse_mods("none"), Some(0));
         assert_eq!(parse_mods("hyper"), None);
     }

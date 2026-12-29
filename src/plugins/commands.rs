@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::config;
 use crate::fuzzy::Query;
 use crate::icon;
+use crate::platform::{CTRL, TRAY};
 use crate::plugin::ShellCommand;
 use crate::plugin::{Action, ActionResult, Aliases, FormField, Icon, Plugin, ResultItem};
 
@@ -41,7 +42,7 @@ fn all(icon: Option<Arc<Icon>>) -> Vec<Row> {
         ),
         command(
             "tray",
-            "Apex: Toggle Tray Icon",
+            &format!("Apex: Toggle {}", TRAY.unwrap_or_default()),
             "systray notification area",
         ),
         command(
@@ -80,7 +81,7 @@ fn all(icon: Option<Arc<Icon>>) -> Vec<Row> {
             "frecency reset forget ranking",
         ),
     ];
-    all.retain(|c| crate::platform::HAS_TRAY || c.id != "tray");
+    all.retain(|c| TRAY.is_some() || c.id != "tray");
     all
 }
 
@@ -203,15 +204,16 @@ impl Plugin for Commands {
 }
 
 fn source_form(title: &str, value: &str) -> ActionResult {
+    let label = format!("Folder (paste with {CTRL}V)");
     ActionResult::RequestForm {
         title: title.to_string(),
         action_id: "add_source",
-        fields: vec![FormField::new("Folder (paste with Ctrl+V)", value)],
+        fields: vec![FormField::new(&label, value)],
     }
 }
 
-/// Open `config.toml` in the default editor, from the tray menu.
-#[cfg(windows)]
+/// Open `config.toml` in the default editor, from the menu of the tray icon.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn open_config_file() {
     open_config(false);
 }
@@ -293,7 +295,7 @@ mod tests {
             ("settings", "settings"),
             ("clear history", "clear_history"),
         ] {
-            if id == "tray" && cfg!(not(windows)) {
+            if id == "tray" && TRAY.is_none() {
                 continue;
             }
             let hits = find(q);

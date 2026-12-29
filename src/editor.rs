@@ -6,6 +6,19 @@
 //! char boundary; the renderer turns them into x coordinates by measuring the
 //! prefix, so nothing here knows about pixels.
 
+/// Where in `text` its first `units` in UTF-16, which some systems count in,
+/// end.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn from_utf16(text: &str, mut units: usize) -> usize {
+    for (at, c) in text.char_indices() {
+        if units < c.len_utf16() {
+            return at;
+        }
+        units -= c.len_utf16();
+    }
+    text.len()
+}
+
 /// Where a caret movement goes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Motion {

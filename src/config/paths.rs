@@ -19,10 +19,10 @@ pub fn source_dir(path: &str) -> String {
     expand_env(&expand_home(path))
 }
 
-/// Whether two paths name the same file, as far as spelling goes: Windows
-/// takes no notice of case.
+/// Whether two paths name the same file, as far as spelling goes: Windows and
+/// macOS take no notice of case.
 pub fn same_path(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         a.eq_ignore_ascii_case(b)
     } else {
         a == b

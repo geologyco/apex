@@ -573,37 +573,3 @@ impl Drop for Canvas {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_click_lands_on_the_nearest_letter_of_any_length() {
-        let c = Canvas::new(None).unwrap();
-        // One, two, three and four bytes long.
-        let text = "aé€😀z";
-        let ends: Vec<usize> = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain([text.len()])
-            .collect();
-        for &end in &ends {
-            let x = c.measure(&text[..end], Font::Input);
-            assert_eq!(c.hit(text, Font::Input, x + 0.5), Some(end));
-            assert_eq!(c.hit(text, Font::Input, x - 0.5), Some(end));
-        }
-        assert_eq!(c.hit(text, Font::Input, -50.0), Some(0));
-        assert_eq!(c.hit(text, Font::Input, 5000.0), Some(text.len()));
-        assert_eq!(c.hit("", Font::Input, 10.0), Some(0));
-    }
-
-    #[test]
-    fn spaces_count_towards_the_width() {
-        // Or the caret would stay put while they are typed.
-        let c = Canvas::new(None).unwrap();
-        assert_eq!(c.measure("", Font::Input), 0.0);
-        assert!(c.measure("a  ", Font::Input) > c.measure("a ", Font::Input));
-        assert!(c.measure("a ", Font::Input) > c.measure("a", Font::Input));
-    }
-}

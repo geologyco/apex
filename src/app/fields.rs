@@ -6,7 +6,7 @@ impl App {
     /// The field keyboard input currently goes to: in search mode the query
     /// or the argument field with the caret, else the prompt's buffer or
     /// the focused form field. None while the actions panel is up.
-    pub(super) fn focused_field(&mut self) -> Option<&mut TextField> {
+    pub fn focused_field(&mut self) -> Option<&mut TextField> {
         match &mut self.mode {
             Mode::Search => match self.args.focus {
                 Some(i) => self.args.fields.get_mut(i).map(|f| &mut f.value),
