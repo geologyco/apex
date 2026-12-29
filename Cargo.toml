@@ -4,7 +4,7 @@
 name = "apex-launcher"
 version = "0.7.0"
 edition = "2024"
-description = "A small, fast launcher for Windows, macOS and Linux. Raycast, but native."
+description = "Launch at the speed of thought. A small, native launcher for Windows, macOS and Linux."
 homepage = "https://shiva.computer/apex"
 repository = "https://github.com/shivajreddy/apex"
 readme = "README.md"
