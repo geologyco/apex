@@ -546,7 +546,7 @@ mod tests {
     fn rewriting_a_list_renumbers_and_spares_other_sections() {
         let text = "# top\n[general]\nstart_menu = true\n\n[hidden]\n1 = 'a'\n2 = 'b'\n3 = 'c'\n";
         // Drop the middle entry; the rest must renumber without a gap.
-        let values = vec!["a".to_string(), "c".to_string()];
+        let values = ["a".to_string(), "c".to_string()];
         let keys: Vec<(String, String)> = values
             .iter()
             .enumerate()

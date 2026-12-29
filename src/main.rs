@@ -17,6 +17,8 @@ macro_rules! dlog {
 
 mod app;
 mod appindex;
+#[cfg(test)]
+mod bench;
 mod config;
 mod editor;
 mod frecency;

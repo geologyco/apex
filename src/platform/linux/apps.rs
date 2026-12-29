@@ -147,8 +147,8 @@ pub fn list() -> Vec<IndexedApp> {
     let themes = Themes::load();
     shown()
         .map(|(id, entry)| IndexedApp {
-            name: entry["Name"].clone(),
-            app_id: id,
+            name: entry["Name"].as_str().into(),
+            app_id: id.into(),
             icon: entry.get("Icon").and_then(|i| themes.get(i)).map(Arc::new),
         })
         .collect()

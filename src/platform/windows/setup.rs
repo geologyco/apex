@@ -80,10 +80,8 @@ fn ensure_logon_task(enabled: bool, exe: &Path) {
         if !create_logon_task(exe) {
             crate::dlog!("setup: schtasks create failed");
         }
-    } else if task_exists() {
-        if !run_schtasks(&["/delete", "/tn", TASK_NAME, "/f"]) {
-            crate::dlog!("setup: schtasks delete failed");
-        }
+    } else if task_exists() && !run_schtasks(&["/delete", "/tn", TASK_NAME, "/f"]) {
+        crate::dlog!("setup: schtasks delete failed");
     }
 }
 

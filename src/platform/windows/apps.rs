@@ -74,8 +74,8 @@ unsafe fn enum_apps_folder(out: &mut Vec<IndexedApp>) -> windows::core::Result<(
                     continue;
                 }
                 out.push(IndexedApp {
-                    name,
-                    app_id,
+                    name: name.into(),
+                    app_id: app_id.into(),
                     icon: icon::from_shell_item(item).map(Arc::new),
                 });
             }

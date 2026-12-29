@@ -602,11 +602,21 @@ unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
 /// fetches the `App` again. Called directly wherever the old design
 /// invalidated; each call is well under a millisecond.
 unsafe fn repaint(hwnd: HWND) {
+    unsafe { repaint_band(hwnd, scene::Band::ALL) }
+}
+
+/// [`repaint`], when all that has changed since the last time is in `band`.
+unsafe fn repaint_band(hwnd: HWND, band: scene::Band) {
     unsafe {
         if !VISIBLE.load(Relaxed) {
             return;
         }
         let Some(app) = app_mut(hwnd) else { return };
+        // A new one has nothing of the last frame.
+        let band = match app.renderer {
+            Some(_) => band,
+            None => scene::Band::ALL,
+        };
         if app.ensure_renderer().is_none() {
             return;
         }
@@ -647,11 +657,17 @@ unsafe fn repaint(hwnd: HWND) {
         let Some(mut renderer) = app.renderer.take() else {
             return;
         };
-        renderer.draw(&app.frame(), &place);
+        renderer.draw(&app.frame(), &place, band);
         app.renderer = Some(renderer);
         // Pump the paint now that the App borrow above is done: WM_PAINT
         // fetches the App again to copy the frame in (see `Canvas::blit`).
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let changed = RECT {
+            left: 0,
+            top: (band.top * scale_px).floor() as i32,
+            right: width as i32,
+            bottom: (band.bottom * scale_px).ceil().min(height as f32) as i32,
+        };
+        let _ = InvalidateRect(Some(hwnd), Some(&changed), false);
         let _ = UpdateWindow(hwnd);
     }
 }
@@ -726,10 +742,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == CARET_TIMER_ID => {
-                if let Some(app) = app_mut(hwnd) {
+                let band = app_mut(hwnd).and_then(|app| {
                     app.caret_visible = !app.caret_visible;
+                    app.caret_band()
+                });
+                if let Some(band) = band {
+                    repaint_band(hwnd, band);
                 }
-                repaint(hwnd);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
@@ -1281,10 +1300,10 @@ unsafe fn show(hwnd: HWND) {
         let _ = SetFocus(Some(hwnd));
 
         // Outside-click dismissal, active only while shown.
-        if MOUSE_HOOK.load(Relaxed) == 0 {
-            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
-                MOUSE_HOOK.store(h.0 as isize, Relaxed);
-            }
+        if MOUSE_HOOK.load(Relaxed) == 0
+            && let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0)
+        {
+            MOUSE_HOOK.store(h.0 as isize, Relaxed);
         }
 
         SetTimer(Some(hwnd), CARET_TIMER_ID, CARET_BLINK_MS, None);

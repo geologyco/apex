@@ -10,8 +10,8 @@
 //! Linux it is hundreds of small files to read, and an SVG library. So the
 //! launcher never does either. A helper - this same exe run with
 //! [`HELPER_FLAG`] - does the work, writes the result to [`path`], and exits;
-//! the launcher reads the file, which is one allocation and touches no new
-//! library.
+//! the launcher reads the file, which touches no new library - and of that
+//! only the names: an icon stays on disk until a row that has it is drawn.
 //!
 //! On every start the launcher loads the previous index immediately, so the
 //! first summon already has everything, and runs the helper in the
@@ -19,7 +19,9 @@
 //! The file lives beside the launch history: machine-local, rebuilt on
 //! demand, safe to delete.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,22 +36,23 @@ pub const HELPER_FLAG: &str = "--index";
 /// Indexing takes about a second; this only matters if the shell hangs.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 
-const MAGIC: &[u8; 8] = b"APEXIDX1";
+const MAGIC: &[u8; 8] = b"APEXIDX2";
 /// "No icon" marker in the file.
 const NO_BLOB: u32 = u32::MAX;
 /// Sanity limits so a corrupt file cannot ask for absurd allocations.
 const MAX_ICON_SIDE: u16 = 256;
 const MAX_ENTRIES: u32 = 100_000;
+const MAX_TABLE: u32 = 64 << 20;
 
 /// One launchable application.
 pub struct IndexedApp {
     /// Display name as shown in the Start menu, or the file stem for a
     /// source-folder entry.
-    pub name: String,
+    pub name: Arc<str>,
     /// What [`crate::apps`] launches it by: on Windows its AppsFolder
     /// parsing name, on Linux the id of its `.desktop` file - or, for either,
     /// the full path of a source-folder file.
-    pub app_id: String,
+    pub app_id: Arc<str>,
     pub icon: Option<Arc<Icon>>,
 }
 
@@ -68,16 +71,30 @@ pub fn path() -> Option<PathBuf> {
 
 /// The index as last written by the helper, if there is one and it parses.
 pub fn load() -> Option<AppIndex> {
-    let bytes = std::fs::read(path()?).ok()?;
     let started = Instant::now();
-    let index = decode(&bytes);
+    let index = read(&path()?);
     crate::dlog!(
-        "index: loaded {} apps from {} KB in {:.1?}",
+        "index: loaded {} apps in {:.1?}",
         index.as_ref().map_or(0, |i| i.apps.len()),
-        bytes.len() / 1024,
         started.elapsed()
     );
     index
+}
+
+/// Read the index at `path`, all but its icons.
+pub fn read(path: &Path) -> Option<AppIndex> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0; HEAD];
+    file.read_exact(&mut head).ok()?;
+    let (magic, length) = head.split_at(MAGIC.len());
+    let length = u32::from_le_bytes(length.try_into().ok()?);
+    if magic != MAGIC || length > MAX_TABLE {
+        return None;
+    }
+    let mut table = vec![0; length as usize];
+    file.read_exact(&mut table).ok()?;
+    let size = file.metadata().ok()?.len();
+    decode(&table, Arc::new(file), size)
 }
 
 /// Entry point for `apex --index`: build the index and write it.
@@ -192,8 +209,8 @@ fn scan_source(dir: &str, out: &mut Vec<IndexedApp>) {
             continue;
         };
         out.push(IndexedApp {
-            name: name.to_string(),
-            app_id: full.to_string(),
+            name: name.into(),
+            app_id: full.into(),
             icon: icon::from_path(full).map(Arc::new),
         });
         found += 1;
@@ -205,21 +222,26 @@ fn scan_source(dir: &str, out: &mut Vec<IndexedApp>) {
 //
 // Little-endian throughout:
 //
-//   "APEXIDX1"
-//   u32 blob count, then per blob: u16 width, u16 height, width*height*4 BGRA
-//   u32 fallback blob, u32 folder blob        (NO_BLOB when absent)
-//   u32 app count, then per app: u16 len + name, u16 len + app id, u32 blob
+//   "APEXIDX2"
+//   u32 length of the table, which is all the launcher reads:
+//     u32 bitmap count, then per bitmap: u16 width, u16 height
+//     u32 fallback bitmap, u32 folder bitmap     (NO_BLOB when absent)
+//     u32 app count, then per app: u16 len + name, u16 len + app id, u32 bitmap
+//   the bitmaps: width*height*4 BGRA each, one after the other
 //
 // Bitmaps are stored once and referenced by index: many apps share the
 // generic icon, and several Store apps share one image, so this keeps the
 // file at a couple of megabytes rather than ten.
+
+/// What comes before the table.
+const HEAD: usize = MAGIC.len() + 4;
 
 fn save(index: &AppIndex) -> std::io::Result<()> {
     let path = path().ok_or(std::io::ErrorKind::NotFound)?;
     crate::config::write_file(&path, &encode(index))
 }
 
-fn encode(index: &AppIndex) -> Vec<u8> {
+pub fn encode(index: &AppIndex) -> Vec<u8> {
     let mut blobs: Vec<Arc<Icon>> = Vec::new();
     // Dedup by pointer first (shared Arcs), then by content, since the same
     // image extracted twice is two allocations with identical pixels.
@@ -250,13 +272,12 @@ fn encode(index: &AppIndex) -> Vec<u8> {
     let fallback = blob_of(&index.fallback);
     let folder = blob_of(&index.folder);
 
-    let mut out = Vec::with_capacity(blobs.iter().map(|b| b.bgra.len() + 4).sum::<usize>() + 4096);
-    out.extend_from_slice(MAGIC);
+    let mut out = MAGIC.to_vec();
+    put_u32(&mut out, 0); // the length, below
     put_u32(&mut out, blobs.len() as u32);
     for b in &blobs {
         put_u16(&mut out, b.width as u16);
         put_u16(&mut out, b.height as u16);
-        out.extend_from_slice(&b.bgra);
     }
     put_u32(&mut out, fallback);
     put_u32(&mut out, folder);
@@ -266,34 +287,40 @@ fn encode(index: &AppIndex) -> Vec<u8> {
         put_str(&mut out, &app.app_id);
         put_u32(&mut out, blob);
     }
+    let length = (out.len() - HEAD) as u32;
+    out[MAGIC.len()..HEAD].copy_from_slice(&length.to_le_bytes());
+    for b in &blobs {
+        out.extend_from_slice(&b.bgra());
+    }
     out
 }
 
-/// Parse a file written by [`encode`]. Anything malformed - wrong magic,
-/// truncated, out-of-range reference - yields `None`, never a panic: the
-/// launcher then just runs the helper again.
-fn decode(bytes: &[u8]) -> Option<AppIndex> {
-    let mut r = Reader { bytes, pos: 0 };
-    if r.take(MAGIC.len())? != MAGIC {
-        return None;
-    }
+/// Parse the table of a file written by [`encode`], `size` bytes long in
+/// all. Anything malformed - truncated, an out-of-range reference - yields
+/// `None`, never a panic: the launcher then just runs the helper again.
+fn decode(table: &[u8], file: Arc<File>, size: u64) -> Option<AppIndex> {
+    let mut r = Reader {
+        bytes: table,
+        pos: 0,
+    };
     let blob_count = r.u32()?;
     if blob_count > MAX_ENTRIES {
         return None;
     }
-    let mut blobs: Vec<Arc<Icon>> = Vec::with_capacity(blob_count as usize);
+    let mut at = (HEAD + table.len()) as u64;
+    let mut blobs: Vec<Arc<Icon>> = Vec::new();
     for _ in 0..blob_count {
         let width = r.u16()?;
         let height = r.u16()?;
         if width == 0 || height == 0 || width > MAX_ICON_SIDE || height > MAX_ICON_SIDE {
             return None;
         }
-        let bgra = r.take(width as usize * height as usize * 4)?.to_vec();
-        blobs.push(Arc::new(Icon {
-            width: width as u32,
-            height: height as u32,
-            bgra,
-        }));
+        let (width, height) = (width as u32, height as u32);
+        blobs.push(Arc::new(Icon::stored(width, height, file.clone(), at)));
+        at += (width * height * 4) as u64;
+    }
+    if at != size {
+        return None;
     }
     let blob = |i: u32| -> Option<Option<Arc<Icon>>> {
         if i == NO_BLOB {
@@ -308,7 +335,7 @@ fn decode(bytes: &[u8]) -> Option<AppIndex> {
     if app_count > MAX_ENTRIES {
         return None;
     }
-    let mut apps = Vec::with_capacity(app_count as usize);
+    let mut apps = Vec::new();
     for _ in 0..app_count {
         let name = r.str()?;
         let app_id = r.str()?;
@@ -340,9 +367,9 @@ impl<'a> Reader<'a> {
         self.take(4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    fn str(&mut self) -> Option<String> {
+    fn str(&mut self) -> Option<Arc<str>> {
         let len = self.u16()? as usize;
-        String::from_utf8(self.take(len)?.to_vec()).ok()
+        std::str::from_utf8(self.take(len)?).ok().map(Arc::from)
     }
 }
 
@@ -372,7 +399,7 @@ fn fnv1a(icon: &Icon) -> u64 {
         .to_le_bytes()
         .iter()
         .chain(icon.height.to_le_bytes().iter())
-        .chain(icon.bgra.iter())
+        .chain(icon.bgra().iter())
     {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -381,7 +408,7 @@ fn fnv1a(icon: &Icon) -> u64 {
 }
 
 fn same_pixels(a: &Icon, b: &Icon) -> bool {
-    a.width == b.width && a.height == b.height && a.bgra == b.bgra
+    a.width == b.width && a.height == b.height && a.bgra() == b.bgra()
 }
 
 #[cfg(test)]
@@ -389,19 +416,24 @@ mod tests {
     use super::*;
 
     fn icon(fill: u8) -> Arc<Icon> {
-        Arc::new(Icon {
-            width: 2,
-            height: 2,
-            bgra: vec![fill; 16],
-        })
+        Arc::new(Icon::new(2, 2, vec![fill; 16]))
     }
 
     fn app(name: &str, icon: Option<Arc<Icon>>) -> IndexedApp {
         IndexedApp {
-            name: name.to_string(),
-            app_id: format!("id-{name}"),
+            name: name.into(),
+            app_id: format!("id-{name}").into(),
             icon,
         }
+    }
+
+    /// What reading a file of these bytes gives.
+    fn read_bytes(test: &str, bytes: &[u8]) -> Option<AppIndex> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/index-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(test);
+        std::fs::write(&path, bytes).unwrap();
+        read(&path)
     }
 
     #[test]
@@ -420,15 +452,14 @@ mod tests {
             folder: None,
         };
         let bytes = encode(&index);
-        // Header + 2 blobs of 20 bytes + refs + 5 apps: three would be 60.
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(bytes[HEAD..HEAD + 4], 2u32.to_le_bytes());
 
-        let back = decode(&bytes).expect("decodes");
+        let back = read_bytes("round-trip", &bytes).expect("decodes");
         assert_eq!(back.apps.len(), 5);
-        assert_eq!(back.apps[0].name, "Alpha");
-        assert_eq!(back.apps[0].app_id, "id-Alpha");
-        assert_eq!(back.apps[0].icon.as_ref().unwrap().bgra, vec![7; 16]);
-        assert_eq!(back.apps[3].icon.as_ref().unwrap().bgra, vec![9; 16]);
+        assert_eq!(&*back.apps[0].name, "Alpha");
+        assert_eq!(&*back.apps[0].app_id, "id-Alpha");
+        assert_eq!(*back.apps[0].icon.as_ref().unwrap().bgra(), [7; 16]);
+        assert_eq!(*back.apps[3].icon.as_ref().unwrap().bgra(), [9; 16]);
         assert!(back.apps[4].icon.is_none());
         assert!(back.folder.is_none());
         // Shared on the way in, shared on the way out.
@@ -444,7 +475,7 @@ mod tests {
 
     #[test]
     fn empty_index_round_trips() {
-        let back = decode(&encode(&AppIndex::default())).expect("decodes");
+        let back = read_bytes("empty", &encode(&AppIndex::default())).expect("decodes");
         assert!(back.apps.is_empty());
         assert!(back.fallback.is_none());
     }
@@ -455,8 +486,8 @@ mod tests {
             apps: vec![app("Café ☕ 日本語", None)],
             ..Default::default()
         };
-        let back = decode(&encode(&index)).unwrap();
-        assert_eq!(back.apps[0].name, "Café ☕ 日本語");
+        let back = read_bytes("unicode", &encode(&index)).unwrap();
+        assert_eq!(&*back.apps[0].name, "Café ☕ 日本語");
     }
 
     #[test]
@@ -467,23 +498,23 @@ mod tests {
             folder: None,
         };
         let bytes = encode(&index);
-        assert!(decode(&bytes).is_some());
+        let read = |bytes: &[u8]| read_bytes("corrupt", bytes);
+        assert!(read(&bytes).is_some());
         // Every truncation point must fail cleanly.
         for cut in 0..bytes.len() {
-            assert!(decode(&bytes[..cut]).is_none(), "cut at {cut} decoded");
+            assert!(read(&bytes[..cut]).is_none(), "cut at {cut} decoded");
         }
-        let mut wrong_magic = bytes.clone();
-        wrong_magic[7] = b'9';
-        assert!(decode(&wrong_magic).is_none());
-        // A blob reference past the end.
-        let mut bad_ref = bytes.clone();
-        let n = bad_ref.len();
-        bad_ref[n - 4..].copy_from_slice(&5u32.to_le_bytes());
-        assert!(decode(&bad_ref).is_none());
-        // A blob claiming an absurd size must not allocate for it.
-        let mut huge = bytes.clone();
-        huge[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
-        assert!(decode(&huge).is_none());
-        assert!(decode(b"").is_none());
+        let edited = |at: usize, new: &[u8]| {
+            let mut bytes = bytes.clone();
+            bytes[at..at + new.len()].copy_from_slice(new);
+            bytes
+        };
+        assert!(read(&edited(7, b"9")).is_none(), "another version");
+        // The app's reference to a bitmap, last in the table, past the end.
+        let table = bytes.len() - 2 * 16;
+        assert!(read(&edited(table - 4, &5u32.to_le_bytes())).is_none());
+        // Absurd sizes, which must not be allocated for.
+        assert!(read(&edited(HEAD + 4, &u16::MAX.to_le_bytes())).is_none());
+        assert!(read(&edited(MAGIC.len(), &u32::MAX.to_le_bytes())).is_none());
     }
 }

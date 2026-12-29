@@ -154,3 +154,80 @@ pub(super) fn draw_field(
     }
     c.unclip();
 }
+
+/// The search bar: the query, or its placeholder, then the selected row's
+/// argument fields.
+pub(super) fn draw_input(c: &mut Canvas, p: &Palette, frame: &Frame, width: f32) {
+    let Frame {
+        query,
+        args,
+        arg_focus,
+        caret_visible,
+        ..
+    } = *frame;
+    let bar = Rect {
+        left: PAD_X,
+        top: 0.0,
+        right: width - PAD_X,
+        bottom: INPUT_H,
+    };
+    if query.is_empty() && args.is_empty() {
+        c.text("Search apps and commands…", Font::Input, &bar, p.dim);
+    }
+    let layout = input_layout(c, query, args);
+    // No caret anywhere while a panel has the keyboard.
+    let typing = frame.panel.is_none();
+    draw_field(
+        c,
+        p,
+        query,
+        Font::Input,
+        &Rect {
+            right: layout.query_right,
+            ..bar
+        },
+        (typing && arg_focus.is_none()).then_some(Focus {
+            caret_visible,
+            caret_half: 12.0,
+        }),
+    );
+    for (i, (arg, &(left, right))) in args.iter().zip(&layout.args).enumerate() {
+        let focused = typing && arg_focus == Some(i);
+        let top = (INPUT_H - ARG_H) / 2.0;
+        // Outline inset half a DIP so the hairline stays crisp; the field
+        // with the caret is drawn brighter.
+        c.stroke_round(
+            &Rect {
+                left: left + 0.5,
+                top: top + 0.5,
+                right: right - 0.5,
+                bottom: top + ARG_H - 0.5,
+            },
+            ARG_RADIUS,
+            if focused { p.dim } else { p.badge_border },
+        );
+        let inner = Rect {
+            left: left + ARG_PAD_X,
+            top,
+            right: right - ARG_PAD_X,
+            bottom: top + ARG_H,
+        };
+        // The argument's name stands in until something is typed.
+        if arg.value.is_empty() {
+            c.clip(&inner);
+            c.text(&arg.label, Font::Arg, &inner, p.dim);
+            c.unclip();
+        }
+        draw_field(
+            c,
+            p,
+            &arg.value,
+            Font::Arg,
+            &inner,
+            focused.then_some(Focus {
+                caret_visible,
+                caret_half: 9.0,
+            }),
+        );
+    }
+}

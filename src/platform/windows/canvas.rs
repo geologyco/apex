@@ -18,11 +18,26 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
+use windows_numerics::Vector2;
 
 pub use windows::core::Error;
 
 use crate::plugin::Icon;
-use crate::scene::{Color, Font, INK_BOX, INPUT_H, Ink, Placement, Rect};
+use crate::scene::{Band, Color, Font, INK_BOX, INPUT_H, Ink, Placement, Rect};
+
+/// The window's rounded corners, which the rim just inside its edge follows.
+/// Windows cuts them itself.
+pub const CORNER: f32 = 8.0;
+
+/// The Enter key in the bottom bar.
+pub const ENTER: &str = "\u{21b5}";
+
+/// How solid the background is over a blur, for an `[appearance] opacity`.
+/// Behind the blur is a material of the theme's own colour, so no more than
+/// that.
+pub fn tint(opacity: f32) -> f32 {
+    opacity
+}
 
 pub struct Canvas {
     dwrite: IDWriteFactory,
@@ -31,7 +46,7 @@ pub struct Canvas {
     formats: Vec<IDWriteTextFormat>,
     target: Option<Target>,
     /// Multiplies the alpha of everything drawn.
-    pub opacity: f32,
+    opacity: f32,
 }
 
 /// Device-dependent resources, recreated if the target is lost or the window
@@ -42,9 +57,10 @@ struct Target {
     dpi: f32,
     /// Recoloured for each thing drawn.
     brush: ID2D1SolidColorBrush,
-    /// D2D copies of plugin icons, keyed by the Arc's data address.
-    /// Dropped with the target (i.e. every hide), so it stays small.
-    icons: HashMap<usize, ID2D1Bitmap>,
+    /// D2D copies of the icons drawn so far, by the address of the icon,
+    /// which being here keeps from being reused. Dropped with the target
+    /// (i.e. every hide), so it stays small.
+    icons: HashMap<*const Icon, (Arc<Icon>, ID2D1Bitmap)>,
 }
 
 /// A 32bpp top-down DIB selected into a memory DC: the pixels the window is
@@ -107,6 +123,15 @@ fn d2d_rect(r: &Rect) -> D2D_RECT_F {
         top: r.top,
         right: r.right,
         bottom: r.bottom,
+    }
+}
+
+fn d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
     }
 }
 
@@ -213,8 +238,11 @@ impl Canvas {
         }
     }
 
-    /// Start a frame. False when there is nothing to draw it on.
-    pub fn begin(&mut self, place: &Placement) -> bool {
+    /// Start drawing the part of a frame that is in `band`: what is there
+    /// goes, and `background` takes its place. False when there is nothing to
+    /// draw it on.
+    pub fn begin(&mut self, place: &Placement, band: Band, background: Color) -> bool {
+        self.opacity = place.opacity;
         unsafe {
             if let Err(e) = self.ensure_target(place.width, place.height, place.dpi) {
                 crate::dlog!("canvas: target creation failed: {e}");
@@ -222,7 +250,14 @@ impl Canvas {
             }
             let rt = &self.target().rt;
             rt.BeginDraw();
-            rt.Clear(None);
+            let part = D2D_RECT_F {
+                left: 0.0,
+                top: band.top,
+                right: f32::MAX,
+                bottom: band.bottom,
+            };
+            rt.PushAxisAlignedClip(&part, D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.Clear(Some(&d2d_color(background)));
         }
         true
     }
@@ -230,6 +265,7 @@ impl Canvas {
     /// Finish the frame, so its pixels are final.
     pub fn end(&mut self) {
         unsafe {
+            self.target().rt.PopAxisAlignedClip();
             if let Err(e) = self.target().rt.EndDraw(None, None) {
                 crate::dlog!("canvas: EndDraw failed: {e}");
                 if e.code() == D2DERR_RECREATE_TARGET {
@@ -272,12 +308,7 @@ impl Canvas {
     unsafe fn brush(&self, color: Color) -> &ID2D1SolidColorBrush {
         let brush = &self.target().brush;
         unsafe {
-            brush.SetColor(&D2D1_COLOR_F {
-                r: color.r,
-                g: color.g,
-                b: color.b,
-                a: color.a,
-            });
+            brush.SetColor(&d2d_color(color));
             brush.SetOpacity(self.opacity);
         }
         brush
@@ -338,19 +369,26 @@ impl Canvas {
         }
     }
 
-    pub fn text(&self, text: &str, font: Font, rect: &Rect, color: Color) {
-        let units: Vec<u16> = text.encode_utf16().collect();
+    /// Draw `text`, and return how wide it came out.
+    pub fn text(&self, text: &str, font: Font, rect: &Rect, color: Color) -> f32 {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Some(layout) = self.layout(text, font, width.max(0.0), height) else {
+            return 0.0;
+        };
+        let at = Vector2 {
+            X: rect.left,
+            Y: rect.top,
+        };
         unsafe {
             let brush = self.brush(color);
-            self.target().rt.DrawText(
-                &units,
-                &self.formats[font as usize],
-                &d2d_rect(rect),
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            self.target()
+                .rt
+                .DrawTextLayout(at, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
+        width_of(&layout)
     }
 
     fn layout(&self, text: &str, font: Font, w: f32, h: f32) -> Option<IDWriteTextLayout> {
@@ -367,14 +405,8 @@ impl Canvas {
         if text.is_empty() {
             return 0.0;
         }
-        let Some(layout) = self.layout(text, font, 8192.0, 512.0) else {
-            return 0.0;
-        };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        if unsafe { layout.GetMetrics(&mut m) }.is_err() {
-            return 0.0;
-        }
-        m.widthIncludingTrailingWhitespace
+        self.layout(text, font, 8192.0, 512.0)
+            .map_or(0.0, |layout| width_of(&layout))
     }
 
     /// The box the visible glyph pixels of `text` occupy, relative to the
@@ -430,14 +462,22 @@ impl Canvas {
     }
 }
 
+fn width_of(layout: &IDWriteTextLayout) -> f32 {
+    let mut m = DWRITE_TEXT_METRICS::default();
+    match unsafe { layout.GetMetrics(&mut m) } {
+        Ok(()) => m.widthIncludingTrailingWhitespace,
+        Err(_) => 0.0,
+    }
+}
+
 /// Get (or create) the per-target D2D bitmap for an icon.
 unsafe fn icon_bitmap(
     rt: &ID2D1RenderTarget,
-    cache: &mut HashMap<usize, ID2D1Bitmap>,
+    cache: &mut HashMap<*const Icon, (Arc<Icon>, ID2D1Bitmap)>,
     icon: &Arc<Icon>,
 ) -> Option<ID2D1Bitmap> {
-    let key = Arc::as_ptr(icon) as usize;
-    if let Some(b) = cache.get(&key) {
+    let key = Arc::as_ptr(icon);
+    if let Some((_, b)) = cache.get(&key) {
         return Some(b.clone());
     }
     unsafe {
@@ -455,12 +495,33 @@ unsafe fn icon_bitmap(
                     width: icon.width,
                     height: icon.height,
                 },
-                Some(icon.bgra.as_ptr() as *const core::ffi::c_void),
+                Some(icon.bgra().as_ptr() as *const core::ffi::c_void),
                 icon.width * 4,
                 &props,
             )
             .ok()?;
-        cache.insert(key, bmp.clone());
+        cache.insert(key, (icon.clone(), bmp.clone()));
         Some(bmp)
+    }
+}
+
+#[cfg(test)]
+impl Canvas {
+    /// Draw without a window, which it does anyway: see [`Self::blit`].
+    pub fn without_window(&mut self, _: &Placement) {}
+
+    /// What was drawn: premultiplied BGRA.
+    pub fn drawn(&self) -> Vec<u8> {
+        let dib = &self.target().dib;
+        let mut section = DIBSECTION::default();
+        unsafe {
+            GetObjectW(
+                dib.bitmap.into(),
+                size_of::<DIBSECTION>() as i32,
+                Some((&raw mut section).cast()),
+            );
+            let bits = section.dsBm.bmBits as *const u8;
+            std::slice::from_raw_parts(bits, (dib.width * dib.height * 4) as usize).to_vec()
+        }
     }
 }

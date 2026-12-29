@@ -63,7 +63,7 @@ use crate::app::{App, Key, UiOutcome};
 use crate::canvas::Canvas;
 use crate::editor::Edit;
 use crate::plugin::ShellCommand;
-use crate::scene::{Font, Placement, ROW_H, WINDOW_WIDTH};
+use crate::scene::{Band, Font, Placement, ROW_H, WINDOW_WIDTH};
 
 const CARET_BLINK: Duration = Duration::from_millis(530);
 /// How long the keyboard has to be gone before the window follows it.
@@ -130,6 +130,7 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
             let device = c.get_data_device(&seat, &qh, ());
             (c, device)
         }),
+        conn: conn.clone(),
         qh,
         view: None,
         keyboard: None,
@@ -240,6 +241,7 @@ pub fn run(config: &crate::config::Config) -> Result<(), Box<dyn Error>> {
 
 struct Shell {
     app: App,
+    conn: Connection,
     qh: QueueHandle<Self>,
     compositor: WlCompositor,
     shm: WlShm,
@@ -294,8 +296,10 @@ struct View {
     configured: bool,
     /// Whether it has yet to show the last frame, and wants no other so far.
     waiting: bool,
-    /// Whether there is something new to draw.
-    dirty: bool,
+    /// What there is to draw anew.
+    dirty: Option<Band>,
+    /// The frame that is drawn but not shown yet, and what is new in it.
+    drawn: Option<(usize, Band)>,
 }
 
 impl Drop for View {
@@ -319,6 +323,8 @@ struct Frames {
     height: u32,
     buffers: [WlBuffer; 2],
     busy: [bool; 2],
+    /// What has changed since each was drawn.
+    stale: [Option<Band>; 2],
 }
 
 impl Frames {
@@ -351,6 +357,7 @@ impl Frames {
             height,
             buffers,
             busy: [false; 2],
+            stale: [Some(Band::ALL); 2],
         })
     }
 }
@@ -362,6 +369,14 @@ impl Drop for Frames {
         }
         let _ = unsafe { munmap(self.pixels.cast(), 2 * self.size) };
     }
+}
+
+/// The slice of the window that has both, if there is a first.
+fn joined(a: Option<Band>, b: Band) -> Band {
+    a.map_or(b, |a| Band {
+        top: a.top.min(b.top),
+        bottom: a.bottom.max(b.bottom),
+    })
 }
 
 impl Shell {
@@ -405,8 +420,12 @@ impl Shell {
             frames: None,
             configured: false,
             waiting: false,
-            dirty: true,
+            dirty: Some(Band::ALL),
+            drawn: None,
         });
+        // Off to the compositor now: the first frame gets drawn while it
+        // answers. Errors show up when reading.
+        let _ = self.conn.flush();
     }
 
     fn hide(&mut self) {
@@ -423,18 +442,29 @@ impl Shell {
     }
 
     fn redraw(&mut self) {
+        self.redraw_band(Band::ALL);
+    }
+
+    fn redraw_band(&mut self, band: Band) {
         if let Some(view) = &mut self.view {
-            view.dirty = true;
+            view.dirty = Some(joined(view.dirty, band));
         }
     }
 
-    /// Draw the current state, once there is something new and the
-    /// compositor is ready for it.
+    /// Draw what is new, and show it once the compositor is ready for it.
     fn draw(&mut self) {
-        let Some(view) = &mut self.view else { return };
-        if !view.dirty || !view.configured || view.waiting {
+        // It wants no other frame so far, and there may be more to draw by
+        // the time it does.
+        if self.view.as_ref().is_none_or(|v| v.waiting) {
             return;
         }
+        self.draw_frame();
+        self.show_frame();
+    }
+
+    fn draw_frame(&mut self) {
+        let Some(view) = &mut self.view else { return };
+        let Some(changed) = view.dirty else { return };
         let pixels = |dips: f32| (dips * self.app.dpi / 96.0).round() as u32;
         let (width, height) = (pixels(WINDOW_WIDTH), pixels(view.height as f32));
         if view
@@ -467,21 +497,38 @@ impl Shell {
         let Some(mut renderer) = self.app.renderer.take() else {
             return;
         };
+        for stale in &mut frames.stale {
+            *stale = Some(joined(*stale, changed));
+        }
+        let stale = frames.stale[free].take().unwrap_or(changed);
         renderer.canvas.pixels = unsafe { frames.pixels.add(free * frames.size) };
-        renderer.draw(&self.app.frame(), &place);
+        renderer.draw(&self.app.frame(), &place, stale);
         self.app.renderer = Some(renderer);
+        view.drawn = Some((free, joined(view.drawn.map(|d| d.1), changed)));
+        view.dirty = self.app.summon.map(|_| Band::ALL);
+    }
 
-        frames.busy[free] = true;
+    fn show_frame(&mut self) {
+        let Some(view) = &mut self.view else { return };
+        let Some(frames) = view.frames.as_mut().filter(|_| view.configured) else {
+            return;
+        };
+        let Some((index, new)) = view.drawn.take() else {
+            return;
+        };
+        frames.busy[index] = true;
         if let Some((_, viewport)) = &view.scaling {
             viewport.set_destination(WINDOW_WIDTH as i32, view.height as i32);
         }
-        view.surface.attach(Some(&frames.buffers[free]), 0, 0);
+        view.surface.attach(Some(&frames.buffers[index]), 0, 0);
+        let scale = self.app.dpi / 96.0;
+        let top = (new.top * scale).floor() as i32;
+        let bottom = (new.bottom * scale).ceil().min(frames.height as f32) as i32;
         view.surface
-            .damage_buffer(0, 0, width as i32, height as i32);
+            .damage_buffer(0, top, frames.width as i32, bottom - top);
         view.surface.frame(&self.qh, ());
         view.surface.commit();
         view.waiting = true;
-        view.dirty = self.app.summon.is_some();
     }
 
     /// When something is due next that no event announces.
@@ -511,7 +558,9 @@ impl Shell {
         if self.blink <= now {
             self.blink = now + CARET_BLINK;
             self.app.caret_visible = !self.app.caret_visible;
-            self.redraw();
+            if let Some(band) = self.app.caret_band() {
+                self.redraw_band(band);
+            }
         }
     }
 
@@ -707,8 +756,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for Shell {
             zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
                 layer.ack_configure(serial);
                 if let Some(view) = &mut shell.view {
+                    // Any but the first wants to see that it was heard.
+                    if view.configured {
+                        view.dirty = Some(Band::ALL);
+                    }
                     view.configured = true;
-                    view.dirty = true;
                 }
             }
             // Its screen is gone.
@@ -730,8 +782,11 @@ impl Dispatch<WpFractionalScaleV1, ()> for Shell {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             // In 120ths. Kept for the next summon, which then need not begin
             // at the wrong one.
-            shell.app.dpi = 96.0 * scale as f32 / 120.0;
-            shell.redraw();
+            let dpi = 96.0 * scale as f32 / 120.0;
+            if dpi != shell.app.dpi {
+                shell.app.dpi = dpi;
+                shell.redraw();
+            }
         }
     }
 }

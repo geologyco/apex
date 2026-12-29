@@ -11,19 +11,23 @@
 
 mod field;
 mod layout;
+mod list;
 mod panel;
+#[cfg(test)]
+mod tests;
 mod theme;
 
 use std::borrow::Cow;
 
-use crate::canvas::{Canvas, Error};
+use crate::canvas::{Canvas, ENTER, Error};
 use crate::editor::{FormEntry, TextField};
 use crate::plugin::{Action, ResultItem};
 
 use field::*;
 pub use layout::*;
+use list::draw_list;
 use panel::draw_panel;
-pub use panel::hit_test_panel;
+pub use panel::{hit_test_panel, panel_band};
 use theme::*;
 
 /// A box in logical DIPs.
@@ -33,6 +37,27 @@ pub struct Rect {
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+}
+
+/// A slice of the window as wide as it is, in logical DIPs: what of it has
+/// changed, so that the rest need not be drawn again.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Band {
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl Band {
+    /// The whole window, however tall.
+    pub const ALL: Band = Band {
+        top: 0.0,
+        bottom: f32::MAX,
+    };
+
+    /// Whether what is between `top` and `bottom` is in it, even in part.
+    pub fn has(&self, top: f32, bottom: f32) -> bool {
+        top < self.bottom && bottom > self.top
+    }
 }
 
 /// Straight (not premultiplied) sRGB.
@@ -205,15 +230,6 @@ pub struct Placement {
     pub opacity: f32,
 }
 
-/// The window's rounded corners, which the rim just inside its edge follows.
-/// Windows cuts them itself, at 8.
-const CORNER: f32 = if cfg!(windows) { 8.0 } else { 11.5 };
-
-/// The Enter key in the bottom bar. Few Linux fonts have the arrow, and
-/// loading one that does costs more than all the other text together, so
-/// there it is a word, set off by a second space.
-const ENTER: &str = if cfg!(windows) { "\u{21b5}" } else { " Enter" };
-
 pub struct Renderer {
     pub canvas: Canvas,
     palette: &'static Palette,
@@ -230,19 +246,11 @@ impl Renderer {
     /// opacity`, default 0.5) over it; otherwise it is painted solid. `dark`
     /// picks the palette.
     pub fn new(translucent: bool, dark: bool, tint: Option<f32>) -> Result<Self, Error> {
-        let clear = 1.0 - tint.unwrap_or(0.5).clamp(0.0, 1.0);
         Ok(Self {
             canvas: Canvas::new()?,
             palette: if dark { &DARK } else { &LIGHT },
             translucent,
-            // Windows puts a material of the theme's own colour behind the
-            // blur. A Linux compositor only blurs, and a white page would
-            // make a dark window gray, so there the tint covers it twice.
-            tint: if cfg!(windows) {
-                1.0 - clear
-            } else {
-                1.0 - clear * clear
-            },
+            tint: crate::canvas::tint(tint.unwrap_or(0.5).clamp(0.0, 1.0)),
         })
     }
 
@@ -304,367 +312,64 @@ impl Renderer {
         )
     }
 
-    /// Draw `frame` onto the canvas.
-    pub fn draw(&mut self, frame: &Frame, place: &Placement) {
-        let Frame {
-            query,
-            args,
-            arg_focus,
-            caret_visible,
-            results,
-            selected,
-            sections,
-            dimmed,
-            enter_hint,
-            scroll,
-            panel,
-        } = frame;
-        let (caret_visible, selected, scroll) = (*caret_visible, *selected, *scroll);
-        let arg_focus = *arg_focus;
+    /// Draw what of `frame` is in `band` onto the canvas, which has the rest
+    /// from before.
+    pub fn draw(&mut self, frame: &Frame, place: &Placement, band: Band) {
         let p = self.palette;
         let c = &mut self.canvas;
-        if !c.begin(place) {
-            return;
-        }
-        let width = place.width as f32 * 96.0 / place.dpi;
-        let height = place.height as f32 * 96.0 / place.dpi;
-        let full = Rect {
-            left: 0.0,
-            top: 0.0,
-            right: width,
-            bottom: height,
-        };
-
         // The compositor's live blur shows through wherever the frame is
         // transparent; when there is one, this is the tint over it. A solid
         // fill is not faded: without a backdrop a faded one would show as a
         // darkened slab rather than a fade. The foreground fades in over it.
         let background = Color {
-            a: if self.translucent { self.tint } else { 1.0 },
+            a: if self.translucent {
+                self.tint * place.opacity
+            } else {
+                1.0
+            },
             ..p.background
         };
-        c.opacity = if self.translucent { place.opacity } else { 1.0 };
-        if cfg!(windows) {
-            c.fill(&full, background);
-        } else {
-            c.fill_round(&full, CORNER + 0.5, background);
+        if !c.begin(place, band, background) {
+            return;
         }
-        c.opacity = place.opacity;
-
-        // Search input: the query (or its placeholder), then the
-        // selected row's argument fields.
-        let input_rect = Rect {
-            left: PAD_X,
-            top: 0.0,
-            right: width - PAD_X,
-            bottom: INPUT_H,
+        let width = place.width as f32 * 96.0 / place.dpi;
+        let height = place.height as f32 * 96.0 / place.dpi;
+        let line = |top| Rect {
+            left: 0.0,
+            top,
+            right: width,
+            bottom: top + 1.0,
         };
-        if query.is_empty() && args.is_empty() {
-            c.text("Search apps and commands…", Font::Input, &input_rect, p.dim);
-        }
-        let layout = input_layout(c, query, args);
-        // No caret anywhere while a panel has the keyboard.
-        let typing = panel.is_none();
-        draw_field(
-            c,
-            p,
-            query,
-            Font::Input,
-            &Rect {
-                right: layout.query_right,
-                ..input_rect
-            },
-            (typing && arg_focus.is_none()).then_some(Focus {
-                caret_visible,
-                caret_half: 12.0,
-            }),
-        );
-        for (i, (arg, &(left, right))) in args.iter().zip(&layout.args).enumerate() {
-            let focused = typing && arg_focus == Some(i);
-            let top = (INPUT_H - ARG_H) / 2.0;
-            // Outline inset half a DIP so the hairline stays crisp; the
-            // field with the caret is drawn brighter.
-            c.stroke_round(
-                &Rect {
-                    left: left + 0.5,
-                    top: top + 0.5,
-                    right: right - 0.5,
-                    bottom: top + ARG_H - 0.5,
-                },
-                ARG_RADIUS,
-                if focused { p.dim } else { p.badge_border },
-            );
-            let inner = Rect {
-                left: left + ARG_PAD_X,
-                top,
-                right: right - ARG_PAD_X,
-                bottom: top + ARG_H,
-            };
-            // The argument's name stands in until something is typed.
-            if arg.value.is_empty() {
-                c.clip(&inner);
-                c.text(&arg.label, Font::Arg, &inner, p.dim);
-                c.unclip();
-            }
-            draw_field(
-                c,
-                p,
-                &arg.value,
-                Font::Arg,
-                &inner,
-                focused.then_some(Focus {
-                    caret_visible,
-                    caret_half: 9.0,
-                }),
-            );
-        }
 
         // The list region and bottom bar are always drawn - the window is
         // a fixed size, so an empty result set leaves the list area blank
         // rather than collapsing the window to the input.
-        c.fill(
-            &Rect {
-                left: 0.0,
-                top: INPUT_H,
-                right: width,
-                bottom: INPUT_H + 1.0,
-            },
-            p.faint,
-        );
-
         let list_top = INPUT_H + 1.0;
-        let view_h = list_viewport_height(results.len(), sections.len());
-        let list = Rect {
-            left: 0.0,
-            top: list_top,
-            right: width,
-            bottom: list_top + view_h,
-        };
-        // Clip so scrolled rows cannot bleed over the input or bar.
-        c.clip(&list);
-
-        for (start, title) in sections.iter() {
-            // A header sits directly above the row it introduces.
-            let hy = list_top + row_offset(sections, *start) - HEADER_H - scroll;
-            if hy + HEADER_H < list_top || hy > list_top + view_h {
-                continue;
-            }
-            c.text(
-                title.as_ref(),
-                Font::Header,
-                &Rect {
-                    left: PAD_X,
-                    top: hy,
-                    right: width - PAD_X,
-                    bottom: hy + HEADER_H,
-                },
-                p.dim,
-            );
-        }
-
-        for (i, item) in results.iter().enumerate() {
-            let y = list_top + row_offset(sections, i) - scroll;
-            // Cull rows outside the viewport: the default list can
-            // hold every installed app.
-            if y + ROW_H < list_top || y > list_top + view_h {
-                continue;
-            }
-            if i == selected {
-                c.fill_round(
-                    &Rect {
-                        left: SEL_MARGIN,
-                        top: y,
-                        right: width - SEL_MARGIN,
-                        bottom: y + ROW_H,
-                    },
-                    8.0,
-                    p.select,
-                );
-            }
-            // A row turned off in the sources view is drawn faded.
-            let off = dimmed.get(i).copied().unwrap_or(false);
-            if let Some(icon) = &item.icon {
-                let top = y + (ROW_H - ICON_SIZE) / 2.0;
-                c.image(
-                    icon,
-                    &Rect {
-                        left: PAD_X,
-                        top,
-                        right: PAD_X + ICON_SIZE,
-                        bottom: top + ICON_SIZE,
-                    },
-                    if off { 0.35 } else { 1.0 },
-                );
-            }
-
-            // The type column on the right, and what follows the title,
-            // measured first: a long title gives way to them.
-            let row = Rect {
-                left: PAD_X,
-                top: y,
-                right: width - PAD_X,
-                bottom: y + ROW_H,
-            };
-            let mut taken = 0.0;
-            if !item.subtitle.is_empty() {
-                c.text(&item.subtitle, Font::Subtitle, &row, p.dim);
-                taken += c.measure(&item.subtitle, Font::Subtitle) + BADGE_GAP;
-            }
-            let category_w = c.measure(&item.category, Font::Title);
-            if !item.category.is_empty() {
-                taken += CATEGORY_GAP + category_w;
-            }
-            let badge = item.badge.as_ref().and_then(|badge| {
-                let text = badge.to_uppercase();
-                let ink = c.ink(&text, Font::Badge)?;
-                taken += BADGE_GAP + ink.width + BADGE_PAD_X * 2.0;
-                Some((text, ink))
-            });
-
-            // Walk a cursor along the row: title, then the dimmed
-            // category, then the alias pill - the Raycast order.
-            let mut cursor = PAD_X + ICON_SIZE + ICON_GAP;
-            let title_right = (row.right - taken).max(cursor);
-            c.text(
-                &item.title,
-                Font::Title,
-                &Rect {
-                    left: cursor,
-                    right: title_right,
-                    ..row
-                },
-                if off { p.dim } else { p.text },
-            );
-            cursor += c
-                .measure(&item.title, Font::Title)
-                .min(title_right - cursor);
-
-            // Category, in the same face as the title but dimmed.
-            if !item.category.is_empty() {
-                cursor += CATEGORY_GAP;
-                c.text(
-                    &item.category,
-                    Font::Title,
-                    &Rect {
-                        left: cursor,
-                        ..row
-                    },
-                    p.dim,
-                );
-                cursor += category_w;
-            }
-
-            // Alias pill, after the title (and category): the alias
-            // in capitals, its ink centred both ways. Centring the
-            // ink rather than the font's line box is what keeps
-            // capitals (no descenders) from floating high.
-            if let Some((text, ink)) = badge {
-                let left = cursor + BADGE_GAP;
-                let pill = Rect {
-                    left,
-                    top: y + (ROW_H - BADGE_H) / 2.0,
-                    right: left + ink.width + BADGE_PAD_X * 2.0,
-                    bottom: y + (ROW_H + BADGE_H) / 2.0,
-                };
-                c.fill_round(&pill, 6.0, p.badge_bg);
-                // Hairline edge, inset half a DIP so the stroke
-                // stays crisp - the key-cap look.
-                c.stroke_round(
-                    &Rect {
-                        left: pill.left + 0.5,
-                        top: pill.top + 0.5,
-                        right: pill.right - 0.5,
-                        bottom: pill.bottom - 0.5,
-                    },
-                    5.5,
-                    p.badge_border,
-                );
-                // Origin such that the ink box lands in the middle of
-                // the pill. The box is generous, so nothing wraps in it.
-                let origin_x = pill.left + BADGE_PAD_X - ink.left;
-                let origin_y = (pill.top + pill.bottom - ink.height) / 2.0 - ink.top;
-                c.text(
-                    &text,
-                    Font::Badge,
-                    &Rect {
-                        left: origin_x,
-                        top: origin_y,
-                        right: origin_x + INK_BOX,
-                        bottom: origin_y + INK_BOX,
-                    },
-                    p.badge_fg,
-                );
-            }
-        }
-        c.unclip();
-
-        // Scrollbar, when the list is taller than the viewport. A
-        // thin rounded thumb on the right edge, sized and positioned
-        // by how far through the content the scroll is - Raycast-style.
-        if let Some(sb) = scrollbar(results.len(), sections.len(), scroll) {
-            let r = SCROLLBAR_W / 2.0;
-            // Faint track the whole viewport tall: the gutter reads
-            // as one even when the thumb is small.
-            c.fill_round(
-                &Rect {
-                    left: sb.x0,
-                    top: sb.track_top,
-                    right: sb.x1,
-                    bottom: sb.track_top + sb.track_h,
-                },
-                r,
-                p.scrollbar_track,
-            );
-            let thumb = Rect {
-                left: sb.x0,
-                top: sb.thumb_top,
-                right: sb.x1,
-                bottom: sb.thumb_top + sb.thumb_h,
-            };
-            c.fill_round(
-                &Rect {
-                    left: thumb.left - SCROLLBAR_HALO,
-                    top: thumb.top - SCROLLBAR_HALO,
-                    right: thumb.right + SCROLLBAR_HALO,
-                    bottom: thumb.bottom + SCROLLBAR_HALO,
-                },
-                r + SCROLLBAR_HALO,
-                p.scrollbar_halo,
-            );
-            c.fill_round(&thumb, r, p.scrollbar);
-        }
-
-        // Bottom bar with key hints.
-        let hint = match panel {
-            Some(PanelView::Form { .. }) => format!("Save {ENTER}      Field Tab"),
-            Some(PanelView::TextInput { .. }) => format!("Confirm {ENTER}"),
-            Some(PanelView::Actions { .. }) => format!("Run {ENTER}"),
-            None => format!("{enter_hint} {ENTER}      Actions Ctrl+K"),
-        };
         let bar_top = height - BAR_H;
-        c.fill(
-            &Rect {
-                left: 0.0,
+        if band.has(0.0, list_top) {
+            draw_input(c, p, frame, width);
+            c.fill(&line(INPUT_H), p.faint);
+        }
+        if band.has(list_top, bar_top) {
+            draw_list(c, p, frame, width, band);
+        }
+        if band.has(bar_top, height) {
+            c.fill(&line(bar_top), p.faint);
+            let bar = Rect {
+                left: PAD_X,
                 top: bar_top,
-                right: width,
-                bottom: bar_top + 1.0,
-            },
-            p.faint,
-        );
-        let bar_rect = Rect {
-            left: PAD_X,
-            top: bar_top,
-            right: width - PAD_X,
-            bottom: height,
-        };
-        c.text("Apex", Font::SubtitleLeft, &bar_rect, p.dim);
-        c.text(&hint, Font::Subtitle, &bar_rect, p.dim);
+                right: width - PAD_X,
+                bottom: height,
+            };
+            c.text("Apex", Font::SubtitleLeft, &bar, p.dim);
+            c.text(&hints(frame), Font::Subtitle, &bar, p.dim);
+        }
 
-        // Overlay panel (actions / text input / form), bottom-right.
-        // Outside the results block: a form can be taller than a short
-        // result list, and the window is sized to fit it.
-        if let Some(view) = panel {
-            draw_panel(c, p, view, (width, height), caret_visible);
+        // Overlay panel (actions / text input / form), bottom-right. Outside
+        // the results block: a form can be taller than a short result list,
+        // and the window is sized to fit it.
+        if let Some(view) = &frame.panel {
+            draw_panel(c, p, view, (width, height), frame.caret_visible, band);
         }
 
         // Glass-edge rim, drawn last so it sits crisply at the very edge
@@ -677,9 +382,19 @@ impl Renderer {
                 right: width - 0.5,
                 bottom: height - 0.5,
             },
-            CORNER,
+            crate::canvas::CORNER,
             p.border,
         );
         c.end();
+    }
+}
+
+/// The keys that do something, for the bottom bar.
+fn hints(frame: &Frame) -> String {
+    match frame.panel {
+        Some(PanelView::Form { .. }) => format!("Save {ENTER}      Field Tab"),
+        Some(PanelView::TextInput { .. }) => format!("Confirm {ENTER}"),
+        Some(PanelView::Actions { .. }) => format!("Run {ENTER}"),
+        None => format!("{} {ENTER}      Actions Ctrl+K", frame.enter_hint),
     }
 }
