@@ -24,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { system: Linux, runner: ubuntu-24.04, smoke: bash .github/smoke/linux.sh }
-          - { system: Windows, runner: windows-2025, smoke: ./.github/smoke/windows.ps1 }
-          - { system: macOS, runner: macos-26, smoke: bash .github/smoke/macos.sh }
+          - { system: Linux, runner: ubuntu-24.04, smoke: bash .github/smoke/linux.sh, install: sh < install.sh }
+          - { system: Windows, runner: windows-2025, smoke: ./.github/smoke/windows.ps1, install: Get-Content -Raw install.ps1 | iex }
+          - { system: macOS, runner: macos-26, smoke: bash .github/smoke/macos.sh, install: sh < install.sh }
     name: ${{ matrix.system }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -59,6 +59,9 @@ jobs:
         run: |
           cargo build --locked --release
           ${{ matrix.smoke }}
+      - name: Install the latest release the way the README does
+        run: ${{ matrix.install }}
+        timeout-minutes: 3
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

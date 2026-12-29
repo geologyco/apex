@@ -52,12 +52,10 @@ pin it to the top, hide it, copy its path. The
 
 ### Windows 10 and 11
 
-In PowerShell, with `arm64` for `x64` on an ARM machine:
+In PowerShell:
 
 ```powershell
-irm https://github.com/shivajreddy/apex/releases/latest/download/apex-windows-x64.zip -OutFile $env:TEMP\apex.zip
-Expand-Archive $env:TEMP\apex.zip $env:LOCALAPPDATA\Programs\Apex -Force
-& $env:LOCALAPPDATA\Programs\Apex\apex.exe
+irm https://shiva.computer/apex/install.ps1 | iex
 ```
 
 Then press `Ctrl+Esc`. Apex asks for administrator rights once, so that its
@@ -67,40 +65,41 @@ with it runs as you.
 ### macOS 11 and later
 
 ```sh
-curl -L https://github.com/shivajreddy/apex/releases/latest/download/apex-macos.tar.gz | tar -xzC /Applications
-open /Applications/Apex.app
+curl -fsSL https://shiva.computer/apex/install.sh | sh
 ```
 
 Then press `Option+Space`. Apex is not signed by an Apple developer account, so
-macOS blocks it when it is downloaded with a browser; with the lines above it
+macOS blocks it when it is downloaded with a browser; with the line above it
 does not.
 
 ### Linux, on Wayland
 
 ```sh
-mkdir -p ~/.local/bin
-curl -L https://github.com/shivajreddy/apex/releases/latest/download/apex-linux-x64.tar.gz | tar -xzC ~/.local/bin apex
+curl -fsSL https://shiva.computer/apex/install.sh | sh
 ```
 
 Then bind a key to `~/.local/bin/apex` in your compositor: the guide has the
 lines for [Hyprland and Sway](https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md#linux).
 It needs `wlr-layer-shell`, which KDE Plasma, niri, labwc and others have too, and
-GNOME does not. There is an `arm64` build as well.
+GNOME does not.
 
 ### With cargo
 
 ```sh
-cargo install apex-launcher
+cargo install --git https://github.com/shivajreddy/apex
 ```
 
 On Linux this takes a C compiler and the headers of cairo, pango and xkbcommon.
 
 ### Update
 
-Run the same lines again. On Windows quit Apex first, with `Apex: Quit`; on macOS
-and Linux, use `Apex: Restart` afterwards.
+Run the same line again. On Windows it asks you to quit Apex, with `Apex: Quit`,
+and then goes on by itself; on Linux pick `Apex: Restart` afterwards.
 
-Every file is built by GitHub from the tagged source, which
+The line runs [`install.ps1`](https://github.com/shivajreddy/apex/blob/main/install.ps1)
+or [`install.sh`](https://github.com/shivajreddy/apex/blob/main/install.sh), which
+fetch the [latest release](https://github.com/shivajreddy/apex/releases/latest)
+for your machine. Every file of it is built by GitHub from the tagged source, as
 `gh attestation verify <file> -R shivajreddy/apex` confirms.
 
 ## Extend it
