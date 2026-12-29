@@ -14,35 +14,43 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::appindex::{self, AppIndex};
 use crate::apps;
-use crate::fuzzy;
+use crate::fuzzy::{Query, Target};
 use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem};
 use crate::script::{self, Window};
 
-pub const ID: &str = "search";
+use super::placed;
 
-/// Score boost for an exact alias hit; large enough to always rank first.
-const ALIAS_BOOST: i32 = 2000;
+pub const ID: &str = "search";
 
 struct AppEntry {
     /// Display name.
-    name: String,
-    /// Case-folded chars aligned with `bonus`.
-    name_folded: Vec<char>,
-    /// Precomputed word-start bonuses.
-    bonus: Vec<i32>,
+    name: Arc<str>,
+    matched: Target,
     /// What [`crate::apps`] launches it by.
-    app_id: String,
+    app_id: Arc<str>,
     icon: Option<Arc<Icon>>,
 }
 
 impl AppEntry {
     fn from_index(app: appindex::IndexedApp) -> Self {
         Self {
-            name_folded: fuzzy::fold_case(&app.name),
-            bonus: fuzzy::bonuses(&app.name),
+            matched: Target::new(&app.name),
             name: app.name,
             app_id: app.app_id,
             icon: app.icon,
+        }
+    }
+
+    fn item(&self, alias: Option<Arc<str>>, score: i32) -> ResultItem {
+        ResultItem {
+            plugin: ID,
+            title: self.name.clone(),
+            badge: alias,
+            category: "".into(),
+            subtitle: "Application".into(),
+            payload: self.app_id.clone(),
+            score,
+            icon: self.icon.clone(),
         }
     }
 }
@@ -109,8 +117,14 @@ impl Search {
         }
     }
 
-    fn alias_of(&self, app_id: &str) -> Option<String> {
-        self.aliases.of(app_id)
+    /// One that lists `index` and nothing else.
+    #[cfg(test)]
+    pub fn with_index(index: AppIndex, aliases: Aliases) -> Self {
+        Self {
+            entries: entries_of(index),
+            pending: None,
+            aliases,
+        }
     }
 
     /// Swap in the newest index the background thread has delivered.
@@ -148,27 +162,21 @@ impl Plugin for Search {
         self.pending = Some(spawn_index(false));
     }
 
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>) {
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
         self.poll_index();
-        let query: Vec<char> = fuzzy::fold_case(q);
-        let query_str: String = query.iter().collect();
+        let ranker = self.aliases.ranker(q);
         for e in &self.entries {
-            let alias = self.alias_of(&e.app_id);
-            let alias_hit = alias.as_deref() == Some(query_str.as_str());
-            let fuzzy_score = fuzzy::score(&query, &e.name_folded, &e.bonus);
-            if fuzzy_score.is_none() && !alias_hit {
-                continue;
+            if let Some((score, alias)) = ranker.rank(&e.matched, &e.app_id) {
+                out.push(e.item(alias, score));
             }
-            let score = fuzzy_score.unwrap_or(0) + if alias_hit { ALIAS_BOOST } else { 0 };
-            out.push(make_item(e, alias.as_deref(), score));
         }
     }
 
     fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
         self.poll_index();
-        let e = self.entries.iter().find(|e| e.app_id == payload)?;
+        let e = self.entries.iter().find(|e| *e.app_id == *payload)?;
         // Score is irrelevant here: the shell orders these by frecency.
-        Some(make_item(e, self.alias_of(&e.app_id).as_deref(), 0))
+        Some(e.item(self.aliases.of(&e.app_id), 0))
     }
 
     fn browse(&mut self, limit: usize, out: &mut Vec<ResultItem>) {
@@ -176,17 +184,14 @@ impl Plugin for Search {
         // `entries` is sorted by name at index time, so this pads the list
         // alphabetically - stable and predictable, and it disappears as
         // launch history fills the rows above it.
-        let mut added = 0;
-        for e in &self.entries {
-            if added == limit {
-                break;
-            }
-            if out.iter().any(|i| i.plugin == ID && i.payload == e.app_id) {
-                continue;
-            }
-            out.push(make_item(e, self.alias_of(&e.app_id).as_deref(), 0));
-            added += 1;
-        }
+        let placed = placed(out, ID);
+        out.extend(
+            self.entries
+                .iter()
+                .filter(|e| !placed.contains(&e.app_id))
+                .take(limit)
+                .map(|e| e.item(self.aliases.of(&e.app_id), 0)),
+        );
     }
 
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
@@ -222,7 +227,7 @@ impl Plugin for Search {
             id: "reveal",
             label: crate::launch::REVEAL_LABEL.to_string(),
         });
-        if let Some(alias) = self.alias_of(&item.payload) {
+        if let Some(alias) = self.aliases.of(&item.payload) {
             actions.push(Action {
                 id: "remove_alias",
                 label: format!("Remove Alias \u{201c}{alias}\u{201d}"),
@@ -287,21 +292,6 @@ impl Plugin for Search {
             }
         }
         ActionResult::Done
-    }
-}
-
-/// Build a result row for an indexed app. Takes the alias rather than
-/// looking it up so callers that already resolved it don't pay twice.
-fn make_item(e: &AppEntry, alias: Option<&str>, score: i32) -> ResultItem {
-    ResultItem {
-        plugin: ID,
-        title: e.name.clone(),
-        badge: alias.map(str::to_string),
-        category: String::new(),
-        subtitle: "Application".to_string(),
-        payload: e.app_id.clone(),
-        score,
-        icon: e.icon.clone(),
     }
 }
 

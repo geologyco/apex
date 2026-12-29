@@ -29,11 +29,7 @@ fn drawn(draw: impl FnOnce(*mut Cairo) -> bool) -> Option<Icon> {
         cairo_destroy(cr);
         ok
     };
-    ok.then_some(Icon {
-        width: PX,
-        height: PX,
-        bgra,
-    })
+    ok.then(|| Icon::new(PX, PX, bgra))
 }
 
 /// One of the plain icons, in a gray that shows on light and dark alike.
@@ -160,11 +156,14 @@ fn scaled(image: *mut Surface) -> Option<Icon> {
     }
 }
 
-/// The three functions apex needs of librsvg.
+type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void;
+type Render =
+    unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int;
+
+/// The functions apex needs of librsvg.
 struct Rsvg {
-    open: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
-    render:
-        unsafe extern "C" fn(*mut c_void, *mut Cairo, *const [f64; 4], *mut *mut c_void) -> c_int,
+    open: Open,
+    render: Render,
 }
 
 fn rsvg() -> Option<&'static Rsvg> {
@@ -186,8 +185,8 @@ fn rsvg() -> Option<&'static Rsvg> {
             return None;
         }
         Some(Rsvg {
-            open: std::mem::transmute(open),
-            render: std::mem::transmute(render),
+            open: std::mem::transmute::<*mut c_void, Open>(open),
+            render: std::mem::transmute::<*mut c_void, Render>(render),
         })
     })
     .as_ref()
@@ -341,8 +340,8 @@ mod tests {
         ];
         for icon in plain.map(stock).into_iter().chain([app()]) {
             let icon = icon.unwrap();
-            assert_eq!(icon.bgra.len(), (icon.width * icon.height * 4) as usize);
-            assert!(icon.bgra.iter().any(|b| *b > 0));
+            assert_eq!(icon.bgra().len(), (icon.width * icon.height * 4) as usize);
+            assert!(icon.bgra().iter().any(|b| *b > 0));
         }
     }
 }

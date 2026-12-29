@@ -18,8 +18,10 @@ use crate::frecency::{self, Frecency};
 use crate::plugin::{
     Action, ActionResult, Argument, FormField, Plugin, ResultItem, ShellCommand, Stock,
 };
-use crate::scene::{Frame, InputHit, PanelHit, PanelView, Renderer};
+use crate::scene::{Band, Frame, InputHit, PanelHit, PanelView, Renderer};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Hard cap on materialised rows. Generous: the default list holds every
 /// installed app, and the list scrolls. Plugins already build a `ResultItem`
@@ -56,23 +58,57 @@ const SHELL: &str = "__shell";
 /// source folder.
 const SEARCH: &str = "search";
 
-/// Identity of a result across plugins.
-///
-/// `/` is a safe separator: plugin ids are bare words, so the first one
-/// always ends the id, whatever the payload holds.
-fn key(plugin: &str, payload: &str) -> String {
-    format!("{plugin}/{payload}")
-}
-
 /// Entries that must always stay reachable: the commands that open the
 /// Hidden and Sources views. Without them, turning something off could not
 /// be undone from inside apex.
-const PROTECTED: [&str; 2] = ["commands/manage", "commands/hidden"];
+const PROTECTED: [(&str, &str); 2] = [("commands", "manage"), ("commands", "hidden")];
 
-/// `keys` with the protected entries removed.
-fn protect(mut keys: Vec<String>) -> Vec<String> {
-    keys.retain(|k| !PROTECTED.contains(&k.as_str()));
-    keys
+/// The entries the user has hidden: payloads, by the plugin they are of.
+/// Nested, so that looking one up - for every row, on every keystroke -
+/// allocates nothing.
+///
+/// In the config they are `plugin/payload`, which is safe to split at the
+/// first `/`: plugin ids are bare words.
+#[derive(Default)]
+struct Hidden(HashMap<String, HashSet<String>>);
+
+impl Hidden {
+    fn new(keys: impl IntoIterator<Item = String>) -> Self {
+        let mut hidden = Self::default();
+        for key in keys {
+            if let Some((plugin, payload)) = key.split_once('/') {
+                hidden.set(plugin, payload, true);
+            }
+        }
+        hidden
+    }
+
+    fn has(&self, plugin: &str, payload: &str) -> bool {
+        self.0.get(plugin).is_some_and(|p| p.contains(payload))
+    }
+
+    /// Hide an entry, or show it again. The [`PROTECTED`] stay.
+    fn set(&mut self, plugin: &str, payload: &str, hide: bool) {
+        if !hide {
+            if let Some(payloads) = self.0.get_mut(plugin) {
+                payloads.remove(payload);
+            }
+        } else if !PROTECTED.contains(&(plugin, payload)) {
+            let payloads = self.0.entry(plugin.to_string()).or_default();
+            payloads.insert(payload.to_string());
+        }
+    }
+
+    /// As they are in the config, in order.
+    fn keys(&self) -> Vec<String> {
+        let payloads = |(plugin, payloads): (&String, &HashSet<String>)| {
+            let key = |payload| format!("{plugin}/{payload}");
+            payloads.iter().map(key).collect::<Vec<_>>()
+        };
+        let mut keys: Vec<String> = self.0.iter().flat_map(payloads).collect();
+        keys.sort();
+        keys
+    }
 }
 
 /// Heading for a plugin's items in the sources view.
@@ -144,7 +180,7 @@ pub enum Mode {
 #[derive(Default)]
 struct ArgInput {
     /// The row they belong to, as `(plugin, payload)`.
-    owner: Option<(&'static str, String)>,
+    owner: Option<(&'static str, Arc<str>)>,
     /// What its plugin asked for.
     specs: Vec<Argument>,
     /// One per spec: its name as the label, which is drawn as the
@@ -235,11 +271,11 @@ pub struct App {
     /// cancelled, so Esc steps back one level instead of closing everything.
     /// `None` when the panel was opened some other way (Enter on a row).
     actions_return: Option<(Vec<Action>, usize)>,
-    /// `plugin/payload` keys the user has hidden. Filtered out of every
-    /// listing, here rather than per-plugin so one action covers them all.
-    hidden: std::collections::HashSet<String>,
+    /// Filtered out of every listing, here rather than per-plugin so one
+    /// action covers them all.
+    hidden: Hidden,
     listing: Listing,
-    folder_icon: Option<std::sync::Arc<crate::plugin::Icon>>,
+    folder_icon: Option<Arc<crate::plugin::Icon>>,
     /// Launch history, applied across all plugins. Lives here rather than in
     /// any one plugin: ranking by past use is a property of the shell, so
     /// every plugin gets it without reimplementing it.
@@ -270,7 +306,7 @@ impl App {
             scroll_drag: None,
             pointer: None,
             actions_return: None,
-            hidden: config.list_values(HIDDEN).into_iter().collect(),
+            hidden: Hidden::new(config.list_values(HIDDEN)),
             listing: Listing::Normal,
             folder_icon: None,
             frecency: Frecency::load(),
@@ -309,7 +345,7 @@ impl App {
         }
         let config = crate::config::Config::load();
         self.read_appearance(&config);
-        self.hidden = config.list_values(HIDDEN).into_iter().collect();
+        self.hidden = Hidden::new(config.list_values(HIDDEN));
         self.listing = Listing::Normal;
         // Clear back to the default list: the reload is otherwise invisible,
         // since the query still matches the command row.
@@ -388,6 +424,19 @@ impl App {
         }
     }
 
+    /// The part of the window that has the caret, all of which its blinking
+    /// changes. `None` while there is nothing to type in.
+    pub fn caret_band(&self) -> Option<Band> {
+        match self.panel() {
+            None => Some(Band {
+                top: 0.0,
+                bottom: crate::scene::INPUT_H,
+            }),
+            Some(PanelView::Actions { .. }) => None,
+            Some(panel) => Some(crate::scene::panel_band(&panel, self.content_height())),
+        }
+    }
+
     /// Everything there is to draw.
     pub fn frame(&self) -> Frame<'_> {
         Frame {
@@ -446,7 +495,7 @@ impl App {
     /// A form panel is taller than the actions panel and can exceed the
     /// result list, so the window grows to fit it rather than clipping.
     pub fn content_height(&self) -> f32 {
-        let base = crate::scene::content_height(self.results.len(), self.sections.len());
+        let base = crate::scene::content_height();
         match &self.mode {
             Mode::Form { fields, .. } => base.max(crate::scene::form_window_height(fields.len())),
             _ => base,

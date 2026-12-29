@@ -5,13 +5,73 @@
 //! constructed: zero memory, zero threads, zero startup cost. The core stays
 //! a thin shell around whatever plugins the user enabled.
 
-/// Decoded icon pixels: premultiplied BGRA, row-major, `width * 4` pitch.
+use std::borrow::Cow;
+use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::fuzzy::{Query, Target};
+
+/// Added to the score of a row whose alias is exactly what was typed; large
+/// enough to always rank first.
+pub const ALIAS_BOOST: i32 = 2000;
+
+/// An icon: premultiplied BGRA, row-major, `width * 4` pitch.
 /// Device-independent so it survives render-target recreation; shared via
 /// `Arc` between the plugin's cache and result items.
 pub struct Icon {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pixels: Pixels,
+}
+
+enum Pixels {
+    Here(Vec<u8>),
+    /// In this file, from this byte on. Where the hundreds of the index stay:
+    /// only the few on screen are ever read.
+    Stored(Arc<File>, u64),
+}
+
+impl Icon {
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Pixels::Here(bgra),
+        }
+    }
+
+    pub fn stored(width: u32, height: u32, file: Arc<File>, at: u64) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Pixels::Stored(file, at),
+        }
+    }
+
+    /// The pixels, read from disk each time for a stored icon: whatever draws
+    /// it keeps them while it is on screen. Always as many as the size says,
+    /// clear ones if the file no longer has them.
+    pub fn bgra(&self) -> Cow<'_, [u8]> {
+        match &self.pixels {
+            Pixels::Here(bgra) => bgra.into(),
+            Pixels::Stored(file, at) => {
+                let mut bgra = vec![0; (self.width * self.height * 4) as usize];
+                let mut file: &File = file;
+                let read = file
+                    .seek(SeekFrom::Start(*at))
+                    .and_then(|_| file.read_exact(&mut bgra));
+                if let Err(e) = read {
+                    crate::dlog!("icon: could not be read: {e}");
+                    bgra.fill(0);
+                }
+                bgra.into()
+            }
+        }
+    }
 }
 
 /// The generic icons, for rows with no program of their own behind them.
@@ -23,28 +83,29 @@ pub enum Stock {
     Script,
 }
 
-/// A single search result row.
+/// A single search result row. One is made for every match on every keystroke,
+/// so its texts are shared with the plugin that has them, not copied.
 pub struct ResultItem {
     /// Id of the plugin that produced this item.
     pub plugin: &'static str,
-    pub title: String,
+    pub title: Arc<str>,
     /// Short label drawn as a pill immediately after the title: the alias
     /// that reaches this item. Kept separate from `subtitle` so it can sit
     /// next to the name rather than in the right-hand type column. The shell
     /// reads it as the alias too: typing it, then Space, jumps into the
     /// item's [arguments](Plugin::arguments).
-    pub badge: Option<String>,
+    pub badge: Option<Arc<str>>,
     /// Dimmed label drawn right after the title (before the alias pill), the
     /// group the item belongs to - e.g. "Apex" for a command. Empty when the
     /// item has no meaningful category. Distinct from `subtitle`, the
     /// right-hand type column.
-    pub category: String,
-    pub subtitle: String,
+    pub category: Cow<'static, str>,
+    pub subtitle: Cow<'static, str>,
     /// Plugin-specific payload (e.g. path of the shortcut to launch).
-    pub payload: String,
+    pub payload: Arc<str>,
     /// Relevance; higher sorts first.
     pub score: i32,
-    pub icon: Option<std::sync::Arc<Icon>>,
+    pub icon: Option<Arc<Icon>>,
 }
 
 /// The `[aliases]` table (alias -> target: an app id or a quicklink key),
@@ -56,22 +117,18 @@ pub struct ResultItem {
 /// config file (`config::upsert_alias_file` / `remove_alias_file`), which
 /// keeps this usable in tests without touching disk.
 #[derive(Clone, Default)]
-pub struct Aliases(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>);
+pub struct Aliases(Rc<RefCell<HashMap<Arc<str>, String>>>);
 
 impl Aliases {
-    pub fn new(map: std::collections::HashMap<String, String>) -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(map)))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, String>> {
-        // A poisoned lock only means another thread panicked mid-update;
-        // the map is still a map.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn new(map: HashMap<String, String>) -> Self {
+        let aliases = Self::default();
+        aliases.reload(map);
+        aliases
     }
 
     /// Replace the whole table, e.g. after re-reading the config file.
-    pub fn reload(&self, map: std::collections::HashMap<String, String>) {
-        *self.lock() = map;
+    pub fn reload(&self, map: HashMap<String, String>) {
+        *self.0.borrow_mut() = map.into_iter().map(|(a, t)| (a.into(), t)).collect();
     }
 
     /// The alias pointing at `target`, if any. Targets compare
@@ -79,24 +136,69 @@ impl Aliases {
     /// parser while a hand-written alias value may not be, and on Windows
     /// app ids are paths and AppUserModelIDs, which are case-insensitive
     /// anyway.
-    pub fn of(&self, target: &str) -> Option<String> {
-        self.lock()
-            .iter()
-            .find(|(_, t)| t.eq_ignore_ascii_case(target))
-            .map(|(a, _)| a.clone())
+    pub fn of(&self, target: &str) -> Option<Arc<str>> {
+        alias_of(&self.0.borrow(), target)
     }
 
     /// Point `alias` at `target`, keeping the file's rule of one alias per
     /// target and one target per alias.
     pub fn set(&self, alias: &str, target: &str) {
-        let mut map = self.lock();
-        map.retain(|a, t| a != alias && !t.eq_ignore_ascii_case(target));
-        map.insert(alias.to_string(), target.to_string());
+        let mut map = self.0.borrow_mut();
+        map.retain(|a, t| **a != *alias && !t.eq_ignore_ascii_case(target));
+        map.insert(alias.into(), target.to_string());
     }
 
     /// Drop whatever alias points at `target`.
     pub fn remove(&self, target: &str) {
-        self.lock().retain(|_, t| !t.eq_ignore_ascii_case(target));
+        self.0
+            .borrow_mut()
+            .retain(|_, t| !t.eq_ignore_ascii_case(target));
+    }
+
+    /// What ranks entries that can have an alias against `query`.
+    pub fn ranker<'a>(&'a self, query: &'a Query<'a>) -> Ranker<'a> {
+        let aliases = self.0.borrow();
+        let meant = aliases
+            .iter()
+            .find(|(alias, _)| query.is(alias))
+            .map(|(_, target)| target.clone());
+        Ranker {
+            query,
+            aliases,
+            meant,
+        }
+    }
+}
+
+fn alias_of(aliases: &HashMap<Arc<str>, String>, target: &str) -> Option<Arc<str>> {
+    aliases
+        .iter()
+        .find(|(_, t)| t.eq_ignore_ascii_case(target))
+        .map(|(a, _)| a.clone())
+}
+
+/// Ranks entries against one query, by name and by alias.
+pub struct Ranker<'a> {
+    query: &'a Query<'a>,
+    aliases: Ref<'a, HashMap<Arc<str>, String>>,
+    /// The target of the alias that was typed, if one was.
+    meant: Option<String>,
+}
+
+impl Ranker<'_> {
+    /// The score of an entry and the alias to show beside it, or `None` when
+    /// it does not match.
+    pub fn rank(&self, name: &Target, target: &str) -> Option<(i32, Option<Arc<str>>)> {
+        let meant = self
+            .meant
+            .as_ref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target));
+        let score = match name.score(self.query) {
+            Some(score) => score + if meant { ALIAS_BOOST } else { 0 },
+            None if meant => ALIAS_BOOST,
+            None => return None,
+        };
+        Some((score, alias_of(&self.aliases, target)))
     }
 }
 
@@ -190,7 +292,7 @@ pub trait Plugin {
 
     /// Append matches for `q` to `out`. Called on every keystroke - must be fast.
     /// Never called with an empty query; see [`Plugin::item_for`].
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>);
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>);
 
     /// Rebuild a result for a payload this plugin produced earlier.
     ///

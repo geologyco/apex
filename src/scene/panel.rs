@@ -35,6 +35,13 @@ pub(super) fn panel_row(view: &PanelView, panel: &Rect, index: usize) -> Rect {
     }
 }
 
+/// How much of the window's height an open panel takes. `height` is the
+/// window's.
+pub fn panel_band(view: &PanelView, height: f32) -> Band {
+    let Rect { top, bottom, .. } = panel_rect(view, WINDOW_WIDTH, height);
+    Band { top, bottom }
+}
+
 /// What of an open panel is under a point. `height` is the window's.
 pub fn hit_test_panel(view: &PanelView, height: f32, x: f32, y: f32) -> PanelHit {
     let panel = panel_rect(view, WINDOW_WIDTH, height);
@@ -58,8 +65,12 @@ pub(super) fn draw_panel(
     view: &PanelView,
     (width, height): (f32, f32),
     caret_visible: bool,
+    band: Band,
 ) {
     let rect = panel_rect(view, width, height);
+    if !band.has(rect.top, rect.bottom) {
+        return;
+    }
     c.fill_round(&rect, 10.0, p.panel);
 
     match view {
@@ -85,8 +96,7 @@ pub(super) fn draw_panel(
                 ..row
             };
             let prompt_text = format!("{prompt}: ");
-            c.text(&prompt_text, Font::Panel, &row, p.dim);
-            let prompt_w = c.measure(&prompt_text, Font::Panel);
+            let prompt_w = c.text(&prompt_text, Font::Panel, &row, p.dim);
             draw_field(
                 c,
                 p,

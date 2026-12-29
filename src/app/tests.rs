@@ -1,4 +1,5 @@
 use super::*;
+use crate::fuzzy::Query;
 
 fn app() -> App {
     App::new(Vec::new(), &crate::config::Config::from_text(""))
@@ -9,7 +10,7 @@ fn row(plugin: &'static str) -> ResultItem {
         plugin,
         title: "Tools".into(),
         badge: None,
-        category: String::new(),
+        category: "".into(),
         subtitle: "Source folder".into(),
         payload: r"D:\Tools".into(),
         score: 0,
@@ -135,7 +136,7 @@ impl Plugin for Stub {
     fn id(&self) -> &'static str {
         "stub"
     }
-    fn query(&mut self, _q: &str, _out: &mut Vec<ResultItem>) {}
+    fn query(&mut self, _q: &Query, _out: &mut Vec<ResultItem>) {}
     // Enter opens a prompt directly; the one action opens the same
     // prompt from the actions panel.
     fn activate(&mut self, _item: &ResultItem, _args: &[String]) -> ActionResult {
@@ -169,7 +170,7 @@ fn sources_view_catalogues_each_plugin_and_marks_hidden_rows_off() {
         vec![Box::new(Stub) as Box<dyn Plugin>],
         &crate::config::Config::from_text(""),
     );
-    a.hidden.insert("stub/beta".to_string());
+    a.hidden.set("stub", "beta", true);
     a.show_manage();
     assert!(a.listing == Listing::Manage);
     assert_eq!(a.results.len(), 2, "every catalogued item, hidden or not");
@@ -267,12 +268,13 @@ fn folder_membership_is_case_insensitive_and_one_level_deep() {
 #[test]
 fn the_recovery_commands_cannot_be_turned_off() {
     // A request to hide them is dropped; anything else goes through.
-    let keys = protect(vec![
-        "commands/manage".to_string(),
-        "commands/hidden".to_string(),
-        "commands/reload".to_string(),
-    ]);
-    assert_eq!(keys, vec!["commands/reload".to_string()]);
+    let mut hidden = Hidden::new(["commands/manage".to_string()]);
+    for id in ["hidden", "reload"] {
+        hidden.set("commands", id, true);
+    }
+    assert_eq!(hidden.keys(), ["commands/reload"]);
+    hidden.set("commands", "reload", false);
+    assert!(hidden.keys().is_empty());
 }
 
 #[test]
@@ -307,7 +309,7 @@ impl Argy {
         let mut r = row("argy");
         r.title = payload.into();
         r.payload = payload.into();
-        r.badge = (payload == "gify").then(|| "g".to_string());
+        r.badge = (payload == "gify").then(|| "g".into());
         r.score = score;
         r
     }
@@ -319,9 +321,9 @@ impl Plugin for Argy {
     }
     // Every row matches; a row whose name starts with the query ranks
     // first.
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>) {
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
         for (payload, score) in Self::ROWS {
-            let boost = if payload.starts_with(q) { 10 } else { 0 };
+            let boost = if payload.starts_with(q.text) { 10 } else { 0 };
             out.push(Self::row(payload, score + boost));
         }
     }
@@ -335,7 +337,7 @@ impl Plugin for Argy {
             name: name.into(),
             required,
         };
-        match item.payload.as_str() {
+        match &*item.payload {
             "gify" => vec![arg("search", true)],
             "pair" => vec![arg("user", true), arg("repo", false)],
             _ => Vec::new(),
@@ -409,7 +411,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 fn tab_moves_into_the_arguments_and_esc_comes_back_out() {
     let (mut a, runs) = argy();
     type_text(&mut a, "gify");
-    assert_eq!(a.results[a.selected].payload, "gify");
+    assert_eq!(&*a.results[a.selected].payload, "gify");
     // The selected row's argument shows after the query, empty.
     assert_eq!(a.arg_fields().len(), 1);
     assert_eq!(a.arg_fields()[0].label, "search");
@@ -420,7 +422,7 @@ fn tab_moves_into_the_arguments_and_esc_comes_back_out() {
     type_text(&mut a, "cats");
     assert_eq!(arg_texts(&a), ["cats"]);
     assert_eq!(a.query.text(), "gify");
-    assert_eq!(a.results[a.selected].payload, "gify");
+    assert_eq!(&*a.results[a.selected].payload, "gify");
     // Esc: back to the query, the value kept. In the query there is
     // nothing to leave, so Esc goes on to dismiss.
     assert!(a.leave_args());
@@ -509,7 +511,7 @@ fn tab_stops_at_either_end() {
     // A row with no arguments has nowhere to go.
     let (mut a, _) = argy();
     type_text(&mut a, "pl");
-    assert_eq!(a.results[a.selected].payload, "plain");
+    assert_eq!(&*a.results[a.selected].payload, "plain");
     assert!(!a.tab(false));
     assert!(a.arg_fields().is_empty());
 }
@@ -554,7 +556,7 @@ fn arguments_belong_to_the_selected_row() {
     type_text(&mut a, "cats");
     // Another row: its own empty fields, the caret back in the query.
     a.move_selection(1);
-    assert_eq!(a.results[a.selected].payload, "pair");
+    assert_eq!(&*a.results[a.selected].payload, "pair");
     assert_eq!(arg_texts(&a), ["", ""]);
     assert_eq!(a.arg_focus(), None);
     // Back again: a fresh field, since what was typed went with the
@@ -569,7 +571,7 @@ fn arguments_belong_to_the_selected_row() {
     type_text(&mut a, "cats");
     assert!(a.leave_args());
     type_text(&mut a, "if");
-    assert_eq!(a.results[a.selected].payload, "gify");
+    assert_eq!(&*a.results[a.selected].payload, "gify");
     assert_eq!(arg_texts(&a), ["cats"]);
 }
 
@@ -596,7 +598,7 @@ fn a_click_puts_the_caret_in_the_field_under_it() {
 fn the_fields_stay_out_of_sight_while_browsing() {
     let (mut a, _) = argy();
     a.clear_query();
-    assert_eq!(a.results[a.selected].payload, "gify");
+    assert_eq!(&*a.results[a.selected].payload, "gify");
     // An empty query lists rows rather than running one, so the fields
     // wait to be used.
     assert!(a.arg_fields().is_empty());
@@ -605,7 +607,7 @@ fn the_fields_stay_out_of_sight_while_browsing() {
     // Dismissing forgets what was typed, even with the same row on top.
     type_text(&mut a, "cats");
     a.clear_query();
-    assert_eq!(a.results[a.selected].payload, "gify");
+    assert_eq!(&*a.results[a.selected].payload, "gify");
     assert!(a.arg_fields().is_empty());
     assert!(a.tab(false));
     assert_eq!(arg_texts(&a), [""]);
@@ -658,7 +660,7 @@ fn the_pointer_selects_once_it_moves_and_a_click_runs() {
     assert!(!a.pointer_moved(100.0, last));
     assert_eq!(a.selected, 0);
     assert!(a.pointer_moved(101.0, last));
-    assert_eq!(a.results[a.selected].payload, "plain");
+    assert_eq!(&*a.results[a.selected].payload, "plain");
     // Let go beside the window: called off.
     assert_eq!(a.pointer_released(-20.0, last, false), UiOutcome::Stay);
     assert!(ran(&runs).is_empty());
@@ -696,14 +698,14 @@ impl Plugin for Live {
     fn id(&self) -> &'static str {
         "live"
     }
-    fn query(&mut self, _q: &str, out: &mut Vec<ResultItem>) {
+    fn query(&mut self, _q: &Query, out: &mut Vec<ResultItem>) {
         out.extend(self.0.borrow().iter().map(|name| ResultItem {
-            payload: name.to_string(),
+            payload: (*name).into(),
             ..row("live")
         }));
     }
     fn browse(&mut self, _limit: usize, out: &mut Vec<ResultItem>) {
-        self.query("", out);
+        self.query(&Query::new(""), out);
     }
     fn activate(&mut self, _item: &ResultItem, _args: &[String]) -> ActionResult {
         ActionResult::Dismiss
@@ -717,7 +719,7 @@ fn when_the_list_changes_the_selected_row_stays_selected() {
         vec![Box::new(Live(rows.clone())) as Box<dyn Plugin>],
         &crate::config::Config::from_text(""),
     );
-    let selected = |a: &App| a.results[a.selected].payload.clone();
+    let selected = |a: &App| a.results[a.selected].payload.to_string();
     a.refresh_on_show();
     // Except at the top, where the best match belongs.
     rows.borrow_mut().insert(0, "a");

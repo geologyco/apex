@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::config;
-use crate::fuzzy;
+use crate::fuzzy::{Query, Target};
 use crate::icon;
 use crate::plugin::{Action, ActionResult, FormField, Icon, Plugin, ResultItem, ShellCommand};
 
@@ -24,36 +24,29 @@ const KEYWORD_PENALTY: i32 = 12;
 
 struct Command {
     id: &'static str,
-    label: &'static str,
-    folded: Vec<char>,
-    bonus: Vec<i32>,
+    /// The label without its prefix, as it is shown.
+    title: Arc<str>,
+    matched: Target,
     /// Label plus hidden synonyms, matched separately so that scoring the
     /// label is unaffected by however many keywords a command carries.
-    alt_folded: Vec<char>,
-    alt_bonus: Vec<i32>,
+    synonyms: Target,
 }
 
 impl Command {
     fn new(id: &'static str, label: &'static str, keywords: &str) -> Self {
-        let alt = format!("{label} {keywords}");
         Self {
             id,
-            label,
-            folded: fuzzy::fold_case(label),
-            bonus: fuzzy::bonuses(label),
-            alt_folded: fuzzy::fold_case(&alt),
-            alt_bonus: fuzzy::bonuses(&alt),
+            title: label.strip_prefix("Apex: ").unwrap_or(label).into(),
+            matched: Target::new(label),
+            synonyms: Target::new(&format!("{label} {keywords}")),
         }
     }
 
-    fn score(&self, query: &[char]) -> Option<i32> {
-        let direct = fuzzy::score(query, &self.folded, &self.bonus);
-        let alt =
-            fuzzy::score(query, &self.alt_folded, &self.alt_bonus).map(|s| s - KEYWORD_PENALTY);
-        match (direct, alt) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        }
+    fn score(&self, query: &Query) -> Option<i32> {
+        let direct = self.matched.score(query);
+        let synonym = self.synonyms.score(query).map(|s| s - KEYWORD_PENALTY);
+        // `None` is less than any score.
+        direct.max(synonym)
     }
 }
 
@@ -142,15 +135,11 @@ impl Commands {
     fn item(&self, c: &Command, score: i32) -> ResultItem {
         ResultItem {
             plugin: ID,
-            title: c
-                .label
-                .strip_prefix("Apex: ")
-                .unwrap_or(c.label)
-                .to_string(),
+            title: c.title.clone(),
             badge: None,
-            category: "Apex".to_string(),
-            subtitle: "Command".to_string(),
-            payload: c.id.to_string(),
+            category: "Apex".into(),
+            subtitle: "Command".into(),
+            payload: c.id.into(),
             score,
             icon: self.icon.clone(),
         }
@@ -162,10 +151,9 @@ impl Plugin for Commands {
         ID
     }
 
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>) {
-        let query = fuzzy::fold_case(q);
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
         for c in &self.commands {
-            if let Some(score) = c.score(&query) {
+            if let Some(score) = c.score(q) {
                 out.push(self.item(c, score));
             }
         }
@@ -192,7 +180,7 @@ impl Plugin for Commands {
     }
 
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
-        match item.payload.as_str() {
+        match &*item.payload {
             "reload" => ActionResult::Refresh,
             "restart" => ActionResult::Shell(ShellCommand::Restart),
             "quit" => ActionResult::Shell(ShellCommand::Quit),
@@ -310,9 +298,9 @@ mod tests {
     fn find(q: &str) -> Vec<String> {
         let mut c = commands();
         let mut out = Vec::new();
-        c.query(q, &mut out);
+        c.query(&Query::new(q), &mut out);
         out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
-        out.into_iter().map(|i| i.payload).collect()
+        out.iter().map(|i| i.payload.to_string()).collect()
     }
 
     #[test]
@@ -377,11 +365,11 @@ mod tests {
         let mut c = commands();
         let item = |id: &str| ResultItem {
             plugin: ID,
-            title: String::new(),
+            title: "".into(),
             badge: None,
-            category: String::new(),
-            subtitle: String::new(),
-            payload: id.to_string(),
+            category: "".into(),
+            subtitle: "".into(),
+            payload: id.into(),
             score: 0,
             icon: None,
         };
@@ -472,7 +460,7 @@ mod tests {
         let mut c = commands();
         let mut out = Vec::new();
         c.catalogue(&mut out);
-        let ids: Vec<&str> = out.iter().map(|i| i.payload.as_str()).collect();
+        let ids: Vec<&str> = out.iter().map(|i| &*i.payload).collect();
         assert!(!ids.contains(&"manage"), "the way back is never toggleable");
         assert!(!ids.contains(&"hidden"));
         assert!(ids.contains(&"reload"));

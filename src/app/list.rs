@@ -2,6 +2,7 @@
 //! views that curate it.
 
 use super::*;
+use crate::fuzzy::Query;
 
 impl App {
     /// Re-run the current query, staying on the same row while there still
@@ -123,8 +124,9 @@ impl App {
             return;
         }
 
+        let query = Query::new(self.query.text());
         for p in &mut self.plugins {
-            p.query(self.query.text(), &mut self.results);
+            p.query(&query, &mut self.results);
         }
         self.drop_hidden();
         for item in &mut self.results {
@@ -154,7 +156,7 @@ impl App {
             if self.results.len() == MAX_SUGGESTIONS {
                 break;
             }
-            if self.hidden.contains(&key(plugin_id, payload)) {
+            if self.hidden.has(plugin_id, payload) {
                 continue;
             }
             let Some(p) = self.plugins.iter_mut().find(|p| p.id() == plugin_id) else {
@@ -188,19 +190,13 @@ impl App {
     }
 
     pub(super) fn drop_hidden(&mut self) {
-        if self.hidden.is_empty() {
-            return;
-        }
         let hidden = &self.hidden;
-        self.results
-            .retain(|i| !hidden.contains(&key(i.plugin, &i.payload)));
+        self.results.retain(|i| !hidden.has(i.plugin, &i.payload));
     }
 
     /// List the hidden entries so they can be restored.
     pub(super) fn fill_hidden(&mut self) {
-        let mut keys: Vec<String> = self.hidden.iter().cloned().collect();
-        keys.sort();
-        for k in keys {
+        for k in self.hidden.keys() {
             let Some((plugin_id, payload)) = k.split_once('/') else {
                 continue;
             };
@@ -233,11 +229,11 @@ impl App {
                 .to_string();
             self.results.push(ResultItem {
                 plugin: SHELL,
-                title: name,
+                title: name.into(),
                 badge: None,
-                category: String::new(),
-                subtitle: "Source folder".to_string(),
-                payload: path,
+                category: "".into(),
+                subtitle: "Source folder".into(),
+                payload: path.into(),
                 score: 0,
                 icon: art.clone(),
             });
@@ -253,11 +249,11 @@ impl App {
     /// Read from the index file, which the helper stocks with it, rather
     /// than extracted here: extraction loads the imaging DLLs for good.
     /// Falls back to extracting only when there is no index yet.
-    pub(super) fn folder_icon(&mut self) -> Option<std::sync::Arc<crate::plugin::Icon>> {
+    pub(super) fn folder_icon(&mut self) -> Option<Arc<crate::plugin::Icon>> {
         if self.folder_icon.is_none() {
             self.folder_icon = crate::appindex::load()
                 .and_then(|index| index.folder)
-                .or_else(|| crate::icon::stock(Stock::Folder).map(std::sync::Arc::new));
+                .or_else(|| crate::icon::stock(Stock::Folder).map(Arc::new));
         }
         self.folder_icon.clone()
     }
@@ -369,8 +365,8 @@ impl App {
         for (title, items) in groups {
             self.sections.push((self.results.len(), title));
             for mut item in items {
-                let off = self.hidden.contains(&key(item.plugin, &item.payload));
-                item.subtitle = if off { "Off" } else { "On" }.to_string();
+                let off = self.hidden.has(item.plugin, &item.payload);
+                item.subtitle = if off { "Off" } else { "On" }.into();
                 self.dimmed.push(off);
                 self.results.push(item);
             }
@@ -407,48 +403,26 @@ impl App {
 
     /// Flip the selected row between on and off.
     pub(super) fn toggle_selected(&mut self) {
-        let Some(item) = self.results.get(self.selected) else {
-            return;
-        };
-        let k = key(item.plugin, &item.payload);
-        let hide = !self.hidden.contains(&k);
-        self.set_keys(vec![k], hide);
+        if let Some(item) = self.results.get(self.selected) {
+            let hide = !self.hidden.has(item.plugin, &item.payload);
+            self.set_hidden(self.selected..self.selected + 1, hide);
+        }
     }
 
     /// Turn every row of the selected row's source on or off.
     pub(super) fn set_source(&mut self, hide: bool) {
-        let range = self.section_range(self.selected);
-        let keys = self.results[range]
-            .iter()
-            .map(|i| key(i.plugin, &i.payload))
-            .collect();
-        self.set_keys(keys, hide);
+        self.set_hidden(self.section_range(self.selected), hide);
     }
 
-    /// Hide or restore the selected entry, and persist the change.
-    pub(super) fn set_hidden(&mut self, hide: bool) {
-        let Some(item) = self.results.get(self.selected) else {
+    /// Hide `rows` or restore them, persist, and rebuild the list in place.
+    pub(super) fn set_hidden(&mut self, rows: std::ops::Range<usize>, hide: bool) {
+        let Some(rows) = self.results.get(rows) else {
             return;
         };
-        let k = key(item.plugin, &item.payload);
-        self.set_keys(vec![k], hide);
-    }
-
-    /// Hide or restore `keys`, persist, and rebuild the list in place. The
-    /// commands that open the Hidden and Sources views can never be hidden:
-    /// they are the way back.
-    pub(super) fn set_keys(&mut self, keys: Vec<String>, hide: bool) {
-        let keys = if hide { protect(keys) } else { keys };
-        for k in keys {
-            if hide {
-                self.hidden.insert(k);
-            } else {
-                self.hidden.remove(&k);
-            }
+        for row in rows {
+            self.hidden.set(row.plugin, &row.payload, hide);
         }
-        let mut values: Vec<String> = self.hidden.iter().cloned().collect();
-        values.sort();
-        crate::config::set_list_file(HIDDEN, &values);
+        crate::config::set_list_file(HIDDEN, &self.hidden.keys());
 
         self.mode = Mode::Search;
         let keep = self.selected;

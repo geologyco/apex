@@ -40,12 +40,11 @@ pub(super) fn drop_alias_lines(text: &str, drop: impl Fn(&str, &str) -> bool) ->
         let trimmed = line.trim();
         if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             in_aliases = name.trim().eq_ignore_ascii_case("aliases");
-        } else if in_aliases {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if drop(&k.trim().to_lowercase(), unquote(v.trim())) {
-                    continue;
-                }
-            }
+        } else if in_aliases
+            && let Some((k, v)) = trimmed.split_once('=')
+            && drop(&k.trim().to_lowercase(), unquote(v.trim()))
+        {
+            continue;
         }
         out.push(line.to_string());
     }

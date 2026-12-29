@@ -77,11 +77,6 @@ pub fn list_content_height(rows: usize, headers: usize) -> f32 {
     LIST_PAD * 2.0 + headers as f32 * HEADER_H + rows as f32 * ROW_H
 }
 
-/// Height given to the list on screen: always the fixed viewport.
-pub fn list_viewport_height(_rows: usize, _headers: usize) -> f32 {
-    LIST_VIEWPORT_H
-}
-
 /// Offset of row `index` within the list content.
 ///
 /// A section header occupies `HEADER_H` immediately above the row it starts
@@ -94,7 +89,7 @@ pub fn row_offset<T>(sections: &[(usize, T)], index: usize) -> f32 {
 /// The window's content height. Fixed: input, separator, the full list
 /// viewport, and the bottom bar - the same whether the list is full, has one
 /// row, or is empty. A fixed window stops the window resizing as you type.
-pub fn content_height(_rows: usize, _headers: usize) -> f32 {
+pub fn content_height() -> f32 {
     INPUT_H + 1.0 + LIST_VIEWPORT_H + BAR_H
 }
 
@@ -119,7 +114,7 @@ impl Scrollbar {
 /// The scrollbar for a list of `rows` and `headers` scrolled to `scroll`, or
 /// `None` when the list fits and there is no scrollbar.
 pub fn scrollbar(rows: usize, headers: usize, scroll: f32) -> Option<Scrollbar> {
-    let view_h = list_viewport_height(rows, headers);
+    let view_h = LIST_VIEWPORT_H;
     let content_h = list_content_height(rows, headers);
     if content_h <= view_h {
         return None;

@@ -106,7 +106,7 @@ impl App {
     pub(super) fn list_metrics(&self) -> (f32, f32) {
         let (rows, headers) = (self.results.len(), self.sections.len());
         (
-            crate::scene::list_viewport_height(rows, headers),
+            crate::scene::LIST_VIEWPORT_H,
             crate::scene::list_content_height(rows, headers),
         )
     }

@@ -6,12 +6,28 @@
 //! `window::Frames`), which blends it over what is behind the window. Any
 //! blur there is the compositor's own.
 
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
 use crate::plugin::Icon;
-use crate::scene::{Color, Font, Ink, Placement, Rect};
+use crate::scene::{Band, Color, Font, Ink, Placement, Rect};
+
+/// The window's rounded corners, which the rim just inside its edge follows.
+pub const CORNER: f32 = 11.5;
+
+/// The Enter key in the bottom bar. Few Linux fonts have the arrow, and
+/// loading one that does costs more than all the other text together, so it
+/// is a word, set off by a second space.
+pub const ENTER: &str = " Enter";
+
+/// How solid the background is over a blur, for an `[appearance] opacity`.
+/// The compositor only blurs, and a white page would make a dark window
+/// gray, so the tint covers it twice.
+pub fn tint(opacity: f32) -> f32 {
+    1.0 - (1.0 - opacity) * (1.0 - opacity)
+}
 
 /// Nothing here fails: out of memory, both libraries end the program.
 pub type Error = std::convert::Infallible;
@@ -38,6 +54,10 @@ pub mod c {
 
     // cairo_format_t
     pub const ARGB32: c_int = 0;
+    // cairo_operator_t
+    pub const CLEAR: c_int = 0;
+    pub const SOURCE: c_int = 1;
+    pub const OVER: c_int = 2;
     // cairo_antialias_t
     pub const ANTIALIAS_DEFAULT: c_int = 0;
     pub const ANTIALIAS_NONE: c_int = 1;
@@ -64,7 +84,8 @@ pub mod c {
         pub fn cairo_save(cr: *mut Cairo);
         pub fn cairo_restore(cr: *mut Cairo);
         pub fn cairo_scale(cr: *mut Cairo, x: f64, y: f64);
-        pub fn cairo_translate(cr: *mut Cairo, x: f64, y: f64);
+        pub fn cairo_identity_matrix(cr: *mut Cairo);
+        pub fn cairo_set_operator(cr: *mut Cairo, operator: c_int);
         pub fn cairo_set_antialias(cr: *mut Cairo, antialias: c_int);
         pub fn cairo_set_source_rgba(cr: *mut Cairo, r: f64, g: f64, b: f64, a: f64);
         pub fn cairo_set_source_surface(cr: *mut Cairo, surface: *mut Surface, x: f64, y: f64);
@@ -81,6 +102,7 @@ pub mod c {
         pub fn cairo_clip(cr: *mut Cairo);
         pub fn cairo_fill(cr: *mut Cairo);
         pub fn cairo_stroke(cr: *mut Cairo);
+        pub fn cairo_paint(cr: *mut Cairo);
         pub fn cairo_paint_with_alpha(cr: *mut Cairo, alpha: f64);
         pub fn cairo_image_surface_create_for_data(
             data: *mut c_uchar,
@@ -165,8 +187,12 @@ pub struct Canvas {
     layout: *mut Layout,
     /// One per [`Font`], in its order.
     fonts: Vec<*mut FontDesc>,
+    /// The icons that have been drawn, at the size they are drawn at: scaling
+    /// one takes ten times as long as copying it. By the address of the icon,
+    /// which being here keeps from being reused.
+    icons: HashMap<*const Icon, (Arc<Icon>, Vec<u8>)>,
     /// Multiplies the alpha of everything drawn.
-    pub opacity: f32,
+    opacity: f32,
 }
 
 impl Canvas {
@@ -203,28 +229,58 @@ impl Canvas {
                 scale: 1.0,
                 layout,
                 fonts: fonts.to_vec(),
+                icons: HashMap::new(),
                 opacity: 1.0,
             })
         }
     }
 
-    /// Start a frame. False when there is nothing to draw it on.
-    pub fn begin(&mut self, place: &Placement) -> bool {
+    /// Start drawing the part of a frame that is in `band`: what is there
+    /// goes, and `background` takes its place, but for the window's corners.
+    /// False when there is nothing to draw it on.
+    pub fn begin(&mut self, place: &Placement, band: Band, background: Color) -> bool {
         if self.pixels.is_null() {
             return false;
         }
         let (width, height) = (place.width as i32, place.height as i32);
         self.scale = place.dpi / 96.0;
+        let scale = self.scale as f64;
+        // Whole pixels, so that nothing is blended with what was there.
+        let top = (band.top as f64 * scale).floor();
+        let bottom = (band.bottom as f64 * scale).ceil().min(height as f64);
+        self.opacity = 1.0;
         unsafe {
-            self.pixels
-                .write_bytes(0, (place.width * place.height * 4) as usize);
             let surface =
                 cairo_image_surface_create_for_data(self.pixels, ARGB32, width, height, width * 4);
             self.cr = cairo_create(surface);
             cairo_surface_destroy(surface);
-            cairo_scale(self.cr, self.scale as f64, self.scale as f64);
+            cairo_rectangle(self.cr, 0.0, top, width as f64, bottom - top);
+            cairo_clip(self.cr);
             cairo_set_line_width(self.cr, 1.0);
+            // Filling and then clearing the corners is several times faster
+            // than clearing and then filling a rounded shape.
+            cairo_set_operator(self.cr, SOURCE);
+            self.color(background);
+            cairo_paint(self.cr);
+            cairo_set_operator(self.cr, CLEAR);
+            let radius = (CORNER as f64 + 0.5) * scale;
+            let (right, bottom) = (width as f64, height as f64);
+            for (i, (x, y)) in [(0.0, 0.0), (right, 0.0), (right, bottom), (0.0, bottom)]
+                .into_iter()
+                .enumerate()
+            {
+                let from = PI + FRAC_PI_2 * i as f64;
+                let cx = if x == 0.0 { radius } else { right - radius };
+                let cy = if y == 0.0 { radius } else { bottom - radius };
+                cairo_move_to(self.cr, x, y);
+                cairo_arc(self.cr, cx, cy, radius, from, from + FRAC_PI_2);
+                cairo_close_path(self.cr);
+            }
+            cairo_fill(self.cr);
+            cairo_set_operator(self.cr, OVER);
+            cairo_scale(self.cr, scale, scale);
         }
+        self.opacity = place.opacity;
         true
     }
 
@@ -281,11 +337,37 @@ impl Canvas {
         unsafe { cairo_fill(self.cr) }
     }
 
-    /// A line one DIP wide, centred on the edge of `rect`.
+    /// A line one DIP wide, centred on the edge of `rect`. Drawn a side and a
+    /// corner at a time, since Cairo makes a mask of the box around whatever
+    /// it draws at once, which here would be the whole window.
     pub fn stroke_round(&self, rect: &Rect, radius: f32, color: Color) {
         self.color(color);
-        self.round_rect(rect, radius);
-        unsafe { cairo_stroke(self.cr) }
+        let r = radius
+            .min((rect.right - rect.left) / 2.0)
+            .min((rect.bottom - rect.top) / 2.0) as f64;
+        let (x0, y0) = (rect.left as f64, rect.top as f64);
+        let (x1, y1) = (rect.right as f64, rect.bottom as f64);
+        let (width, height) = (x1 - x0 - 2.0 * r, y1 - y0 - 2.0 * r);
+        unsafe {
+            for (x, y, w, h) in [
+                (x0 + r, y0 - 0.5, width, 1.0),
+                (x0 + r, y1 - 0.5, width, 1.0),
+                (x0 - 0.5, y0 + r, 1.0, height),
+                (x1 - 0.5, y0 + r, 1.0, height),
+            ] {
+                cairo_rectangle(self.cr, x, y, w, h);
+                cairo_fill(self.cr);
+            }
+            for (x, y, from) in [
+                (x0 + r, y0 + r, PI),
+                (x1 - r, y0 + r, PI + FRAC_PI_2),
+                (x1 - r, y1 - r, 0.0),
+                (x0 + r, y1 - r, FRAC_PI_2),
+            ] {
+                cairo_arc(self.cr, x, y, r, from, from + FRAC_PI_2);
+                cairo_stroke(self.cr);
+            }
+        }
     }
 
     /// Draw only inside `rect` until [`Self::unclip`]. To whole pixels,
@@ -305,20 +387,21 @@ impl Canvas {
     }
 
     pub fn image(&mut self, icon: &Arc<Icon>, rect: &Rect, alpha: f32) {
-        let (width, height) = (icon.width as i32, icon.height as i32);
+        // On whole pixels, so that it is only copied, and sharp.
+        let pixels = |dips: f32| (dips * self.scale).round();
+        let side = pixels(rect.right - rect.left) as i32;
+        let (x, y) = (pixels(rect.left) as f64, pixels(rect.top) as f64);
+        let (_, scaled) = self
+            .icons
+            .entry(Arc::as_ptr(icon))
+            .or_insert_with(|| (icon.clone(), scaled(icon, side)));
         unsafe {
             // Never written to, for all that Cairo asks for it to be.
-            let pixels = icon.bgra.as_ptr().cast_mut();
-            let surface =
-                cairo_image_surface_create_for_data(pixels, ARGB32, width, height, width * 4);
+            let pixels = scaled.as_mut_ptr();
+            let surface = cairo_image_surface_create_for_data(pixels, ARGB32, side, side, side * 4);
             cairo_save(self.cr);
-            cairo_translate(self.cr, rect.left as f64, rect.top as f64);
-            cairo_scale(
-                self.cr,
-                (rect.right - rect.left) as f64 / width as f64,
-                (rect.bottom - rect.top) as f64 / height as f64,
-            );
-            cairo_set_source_surface(self.cr, surface, 0.0, 0.0);
+            cairo_identity_matrix(self.cr);
+            cairo_set_source_surface(self.cr, surface, x, y);
             cairo_paint_with_alpha(self.cr, (alpha * self.opacity) as f64);
             cairo_restore(self.cr);
             cairo_surface_destroy(surface);
@@ -349,15 +432,17 @@ impl Canvas {
         (width as f32 / SCALE, height as f32 / SCALE)
     }
 
-    pub fn text(&self, text: &str, font: Font, rect: &Rect, color: Color) {
+    /// Draw `text`, and return how wide it came out.
+    pub fn text(&self, text: &str, font: Font, rect: &Rect, color: Color) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
         let style = font.style();
-        self.lay_out(
-            text,
-            font,
-            (!style.runs_on).then_some(rect.right - rect.left),
-        );
+        let width = rect.right - rect.left;
+        self.lay_out(text, font, (!style.runs_on).then_some(width));
+        let (width, height) = self.size();
         let top = if style.middle {
-            (rect.top + rect.bottom - self.size().1) / 2.0
+            (rect.top + rect.bottom - height) / 2.0
         } else {
             rect.top
         };
@@ -369,10 +454,14 @@ impl Canvas {
             cairo_move_to(self.cr, rect.left as f64, (foot - baseline) as f64);
             pango_cairo_show_layout(self.cr, self.layout);
         }
+        width
     }
 
     /// Width of `text` in DIPs.
     pub fn measure(&self, text: &str, font: Font) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
         self.lay_out(text, font, None);
         self.size().0
     }
@@ -412,6 +501,53 @@ impl Canvas {
         let start = index as usize;
         let past = text[start..].chars().take(trailing as usize);
         Some(start + past.map(char::len_utf8).sum::<usize>())
+    }
+}
+
+/// The pixels of `icon`, at `side` pixels a side.
+fn scaled(icon: &Icon, side: i32) -> Vec<u8> {
+    let mut to = vec![0; (side * side * 4) as usize];
+    let (width, height) = (icon.width as i32, icon.height as i32);
+    let mut from = icon.bgra().into_owned();
+    unsafe {
+        let surface =
+            cairo_image_surface_create_for_data(to.as_mut_ptr(), ARGB32, side, side, side * 4);
+        let cr = cairo_create(surface);
+        cairo_surface_destroy(surface);
+        let source = cairo_image_surface_create_for_data(
+            from.as_mut_ptr(),
+            ARGB32,
+            width,
+            height,
+            width * 4,
+        );
+        cairo_scale(cr, side as f64 / width as f64, side as f64 / height as f64);
+        cairo_set_source_surface(cr, source, 0.0, 0.0);
+        cairo_paint(cr);
+        cairo_surface_destroy(source);
+        cairo_destroy(cr);
+    }
+    to
+}
+
+#[cfg(test)]
+thread_local!(static MEMORY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+
+#[cfg(test)]
+impl Canvas {
+    /// Draw in memory that every canvas of a test shares, in place of a
+    /// window's.
+    pub fn without_window(&mut self, place: &Placement) {
+        let size = (place.width * place.height * 4) as usize;
+        MEMORY.with_borrow_mut(|memory| {
+            memory.resize(size, 0);
+            self.pixels = memory.as_mut_ptr();
+        });
+    }
+
+    /// What was drawn there: premultiplied BGRA.
+    pub fn drawn(&self) -> Vec<u8> {
+        MEMORY.with_borrow(Vec::clone)
     }
 }
 

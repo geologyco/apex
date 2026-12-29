@@ -42,9 +42,9 @@ pub fn from_shell_item(item: &IShellItem) -> Option<Icon> {
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
-        let icon = from_hbitmap(hbmp);
+        let pixels = from_hbitmap(hbmp);
         let _ = DeleteObject(hbmp.into());
-        icon
+        pixels.map(Pixels::icon)
     }
 }
 
@@ -102,14 +102,27 @@ unsafe fn from_hicon(hicon: HICON) -> Option<Icon> {
     unsafe {
         let mut info = ICONINFO::default();
         GetIconInfo(hicon, &mut info).ok()?;
-        let icon = from_hbitmap(info.hbmColor).map(premultiply);
+        let pixels = from_hbitmap(info.hbmColor).map(premultiply);
         let _ = DeleteObject(info.hbmColor.into());
         let _ = DeleteObject(info.hbmMask.into());
-        icon
+        pixels.map(Pixels::icon)
     }
 }
 
-unsafe fn from_hbitmap(hbmp: HBITMAP) -> Option<Icon> {
+/// What an [`Icon`] is made from.
+struct Pixels {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+impl Pixels {
+    fn icon(self) -> Icon {
+        Icon::new(self.width, self.height, self.bgra)
+    }
+}
+
+unsafe fn from_hbitmap(hbmp: HBITMAP) -> Option<Pixels> {
     unsafe {
         let mut bm = BITMAP::default();
         if GetObjectW(
@@ -152,7 +165,7 @@ unsafe fn from_hbitmap(hbmp: HBITMAP) -> Option<Icon> {
         if lines == 0 {
             return None;
         }
-        Some(Icon {
+        Some(Pixels {
             width: w as u32,
             height: h as u32,
             bgra,
@@ -165,7 +178,7 @@ unsafe fn from_hbitmap(hbmp: HBITMAP) -> Option<Icon> {
 ///
 /// Only needed for `HICON` sources; `IShellItemImageFactory` already returns
 /// premultiplied pixels.
-fn premultiply(mut icon: Icon) -> Icon {
+fn premultiply(mut icon: Pixels) -> Pixels {
     let (pixels, _) = icon.bgra.as_chunks_mut::<4>();
     // Legacy icons have no alpha channel at all, leaving it uniformly zero.
     // Taking that literally would render nothing, so read it as opaque.
@@ -188,8 +201,8 @@ fn premultiply(mut icon: Icon) -> Icon {
 mod tests {
     use super::*;
 
-    fn icon_of(bgra: Vec<u8>) -> Icon {
-        Icon {
+    fn icon_of(bgra: Vec<u8>) -> Pixels {
+        Pixels {
             width: (bgra.len() / 4) as u32,
             height: 1,
             bgra,

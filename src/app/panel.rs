@@ -26,7 +26,7 @@ impl App {
         // rather than each plugin reimplementing the same entry.
         match self.listing {
             Listing::Manage => {
-                let off = self.hidden.contains(&key(item.plugin, &item.payload));
+                let off = self.hidden.has(item.plugin, &item.payload);
                 let source = self.section_title(self.selected);
                 actions.push(Action {
                     id: ACTION_TOGGLE,
@@ -96,11 +96,11 @@ impl App {
         // Shell-level actions never reach a plugin.
         match action_id {
             ACTION_HIDE => {
-                self.set_hidden(true);
+                self.set_hidden(self.selected..self.selected + 1, true);
                 return UiOutcome::Stay;
             }
             ACTION_UNHIDE => {
-                self.set_hidden(false);
+                self.set_hidden(self.selected..self.selected + 1, false);
                 return UiOutcome::Stay;
             }
             ACTION_REMOVE_SOURCE => {

@@ -26,33 +26,30 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::config::{self, same_path};
-use crate::fuzzy;
+use crate::fuzzy::{Query, Target};
 use crate::icon;
 use crate::plugin::{Action, ActionResult, Aliases, Icon, Plugin, ResultItem, Stock};
 use crate::script::{self, Window};
 
-pub const ID: &str = "scripts";
+use super::placed;
 
-/// Score boost for an exact alias hit; the figure the other plugins use.
-const ALIAS_BOOST: i32 = 2000;
+pub const ID: &str = "scripts";
 
 struct Entry {
     /// The script's full path, and the payload: launch history, aliases and
     /// hiding all key on it.
-    path: String,
+    path: Arc<str>,
     /// Its file name, without the extension.
-    name: String,
-    name_folded: Vec<char>,
-    bonus: Vec<i32>,
+    name: Arc<str>,
+    matched: Target,
 }
 
 impl Entry {
     fn new(path: String, name: String) -> Self {
         Self {
-            name_folded: fuzzy::fold_case(&name),
-            bonus: fuzzy::bonuses(&name),
-            path,
-            name,
+            matched: Target::new(&name),
+            path: path.into(),
+            name: name.into(),
         }
     }
 }
@@ -96,13 +93,13 @@ impl Scripts {
         self.entries.iter().find(|e| same_path(&e.path, path))
     }
 
-    fn item(&self, e: &Entry, alias: Option<&str>, score: i32) -> ResultItem {
+    fn item(&self, e: &Entry, alias: Option<Arc<str>>, score: i32) -> ResultItem {
         ResultItem {
             plugin: ID,
             title: e.name.clone(),
-            badge: alias.map(str::to_string),
-            category: String::new(),
-            subtitle: "Script".to_string(),
+            badge: alias,
+            category: "".into(),
+            subtitle: "Script".into(),
             payload: e.path.clone(),
             score,
             icon: self.icon.clone(),
@@ -125,41 +122,32 @@ impl Plugin for Scripts {
         self.pending = Some(spawn_scan(cfg.script_folders()));
     }
 
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>) {
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
         self.poll();
-        let query = fuzzy::fold_case(q);
-        let query_str: String = query.iter().collect();
+        let ranker = self.aliases.ranker(q);
         for e in &self.entries {
-            let alias = self.aliases.of(&e.path);
-            let alias_hit = alias.as_deref() == Some(query_str.as_str());
-            let fuzzy_score = fuzzy::score(&query, &e.name_folded, &e.bonus);
-            if fuzzy_score.is_none() && !alias_hit {
-                continue;
+            if let Some((score, alias)) = ranker.rank(&e.matched, &e.path) {
+                out.push(self.item(e, alias, score));
             }
-            let score = fuzzy_score.unwrap_or(0) + if alias_hit { ALIAS_BOOST } else { 0 };
-            out.push(self.item(e, alias.as_deref(), score));
         }
     }
 
     fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
         self.poll();
         let e = self.find(payload)?;
-        Some(self.item(e, self.aliases.of(&e.path).as_deref(), 0))
+        Some(self.item(e, self.aliases.of(&e.path), 0))
     }
 
     fn browse(&mut self, limit: usize, out: &mut Vec<ResultItem>) {
         self.poll();
-        let mut added = 0;
-        for e in &self.entries {
-            if added == limit {
-                break;
-            }
-            if out.iter().any(|i| i.plugin == ID && i.payload == e.path) {
-                continue;
-            }
-            out.push(self.item(e, self.aliases.of(&e.path).as_deref(), 0));
-            added += 1;
-        }
+        let placed = placed(out, ID);
+        out.extend(
+            self.entries
+                .iter()
+                .filter(|e| !placed.contains(&e.path))
+                .take(limit)
+                .map(|e| self.item(e, self.aliases.of(&e.path), 0)),
+        );
     }
 
     fn activate(&mut self, item: &ResultItem, _args: &[String]) -> ActionResult {
@@ -194,7 +182,7 @@ impl Plugin for Scripts {
     }
 
     fn run_action(&mut self, action_id: &str, item: &ResultItem, args: &[String]) -> ActionResult {
-        let path = item.payload.as_str();
+        let path = &*item.payload;
         let ran = |started: bool| {
             if started {
                 ActionResult::Close
@@ -290,6 +278,7 @@ fn scan(folders: &[String]) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::ALIAS_BOOST;
 
     /// A folder of files under `target`, removed again afterwards. A name
     /// ending in `\` is made a folder.
@@ -330,7 +319,7 @@ mod tests {
     }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
-        entries.iter().map(|e| e.name.as_str()).collect()
+        entries.iter().map(|e| &*e.name).collect()
     }
 
     fn plugin(entries: Vec<Entry>) -> Scripts {
@@ -360,7 +349,7 @@ mod tests {
         let entries = scan(&[f.dir()]);
         // Sorted by name whatever its case; one level deep; files only.
         assert_eq!(names(&entries), ["Backup", "build", "flush-dns", "tool"]);
-        assert_eq!(entries[2].path, f.file("flush-dns.ps1"));
+        assert_eq!(&*entries[2].path, f.file("flush-dns.ps1"));
     }
 
     #[test]
@@ -376,7 +365,7 @@ mod tests {
             format!("{}/", f.dir().replace('\\', "/")),
         ]);
         assert_eq!(names(&entries), ["a", "b"]);
-        assert_eq!(entries[0].path, f.file("a.ps1"));
+        assert_eq!(&*entries[0].path, f.file("a.ps1"));
         // Nothing at all to read is no error either.
         assert!(scan(&[]).is_empty());
     }
@@ -393,7 +382,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "never read");
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        assert_eq!(item.title, "flush-dns");
+        assert_eq!(&*item.title, "flush-dns");
         assert_eq!(item.subtitle, "Script");
         assert_eq!(item.plugin, ID);
     }
@@ -405,15 +394,15 @@ mod tests {
             Entry::new(r"C:\s\deploy.sh".into(), "deploy".into()),
         ]);
         let mut out = Vec::new();
-        p.query("dns", &mut out);
+        p.query(&Query::new("dns"), &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].payload, r"C:\s\flush-dns.ps1");
+        assert_eq!(&*out[0].payload, r"C:\s\flush-dns.ps1");
 
         // An exact alias hit ranks first, and shows as the badge.
         p.aliases.set("fd", r"C:\s\flush-dns.ps1");
         out.clear();
-        p.query("fd", &mut out);
-        assert_eq!(out[0].payload, r"C:\s\flush-dns.ps1");
+        p.query(&Query::new("fd"), &mut out);
+        assert_eq!(&*out[0].payload, r"C:\s\flush-dns.ps1");
         assert!(out[0].score >= ALIAS_BOOST);
         assert_eq!(out[0].badge.as_deref(), Some("fd"));
 
@@ -432,7 +421,7 @@ mod tests {
         let mut out = vec![p.item_for(r"C:\s\a.ps1").unwrap()];
         p.browse(8, &mut out);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[1].payload, r"C:\s\b.ps1");
+        assert_eq!(&*out[1].payload, r"C:\s\b.ps1");
     }
 
     #[test]

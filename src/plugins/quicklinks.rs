@@ -38,13 +38,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config;
-use crate::fuzzy;
+use crate::fuzzy::{Query, Target};
 use crate::icon;
 use crate::plugin::{
     Action, ActionResult, Aliases, Argument, FormField, Icon, Plugin, ResultItem, Stock,
 };
 use crate::script::{self, Window};
 
+use super::placed;
 use super::template::{ScriptLink, Template};
 
 pub const ID: &str = "quicklinks";
@@ -64,22 +65,17 @@ const LINK_LABEL: &str = "Link  \u{b7}  include {argument} to take input";
 /// The form's window field, which only a script link uses.
 const WINDOW_LABEL: &str = "Script window (optional): hidden, keep or close";
 
-/// Score boost for an exact alias hit; large enough to always rank first
-/// (the same figure the application plugin uses).
-const ALIAS_BOOST: i32 = 2000;
-
 struct Entry {
     /// Config section suffix, and the payload. Stable across renames so
     /// launch history survives editing the name.
-    slug: String,
-    name: String,
+    slug: Arc<str>,
+    name: Arc<str>,
     link: String,
     open_with: String,
     /// The `window` setting as written, for a script link. Kept verbatim so
     /// the edit form shows what the file says, even if it is not valid.
     window: String,
-    name_folded: Vec<char>,
-    bonus: Vec<i32>,
+    matched: Target,
     icon: Option<Arc<Icon>>,
 }
 
@@ -93,10 +89,9 @@ impl Entry {
         icon: Option<Arc<Icon>>,
     ) -> Self {
         Self {
-            name_folded: fuzzy::fold_case(&name),
-            bonus: fuzzy::bonuses(&name),
-            slug,
-            name,
+            matched: Target::new(&name),
+            slug: slug.into(),
+            name: name.into(),
             link,
             open_with,
             window,
@@ -131,13 +126,13 @@ impl Entry {
         })
     }
 
-    fn item(&self, alias: Option<&str>, score: i32) -> ResultItem {
+    fn item(&self, alias: Option<Arc<str>>, score: i32) -> ResultItem {
         ResultItem {
             plugin: ID,
             title: self.name.clone(),
-            badge: alias.map(str::to_string),
-            category: String::new(),
-            subtitle: "Quicklink".to_string(),
+            badge: alias,
+            category: "".into(),
+            subtitle: "Quicklink".into(),
             payload: self.slug.clone(),
             score,
             icon: self.icon.clone(),
@@ -174,10 +169,8 @@ fn icon_for(link: &str) -> Stock {
 
 pub struct Quicklinks {
     entries: Vec<Entry>,
-    /// Precomputed match data for [`CREATE_LABEL`], so the synthetic row
-    /// costs no allocation per keystroke.
-    create_folded: Vec<char>,
-    create_bonus: Vec<i32>,
+    /// [`CREATE_LABEL`], for the synthetic row.
+    create: Target,
     icons: IconCache,
     /// The `[aliases]` table, one instance shared with the application
     /// plugin. An entry is ours when its target is one of our slugs (a slug
@@ -213,35 +206,24 @@ impl Quicklinks {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             entries,
-            create_folded: fuzzy::fold_case(CREATE_LABEL),
-            create_bonus: fuzzy::bonuses(CREATE_LABEL),
+            create: Target::new(CREATE_LABEL),
             icons,
             aliases,
         }
     }
 
     fn find(&self, slug: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.slug == slug)
-    }
-
-    /// The alias pointing at `slug`, if any.
-    fn alias_of(&self, slug: &str) -> Option<String> {
-        self.aliases.of(slug)
-    }
-
-    /// The row for an entry, alias pill included.
-    fn make_item(&self, e: &Entry, score: i32) -> ResultItem {
-        e.item(self.alias_of(&e.slug).as_deref(), score)
+        self.entries.iter().find(|e| *e.slug == *slug)
     }
 
     fn create_item(&mut self, score: i32) -> ResultItem {
         ResultItem {
             plugin: ID,
-            title: CREATE_LABEL.to_string(),
+            title: CREATE_LABEL.into(),
             badge: None,
-            category: String::new(),
-            subtitle: "Quicklink".to_string(),
-            payload: CREATE_PAYLOAD.to_string(),
+            category: "".into(),
+            subtitle: "Quicklink".into(),
+            payload: CREATE_PAYLOAD.into(),
             score,
             icon: self.icons.get(Stock::Internet),
         }
@@ -265,7 +247,7 @@ impl Quicklinks {
     fn form(title: &str, entry: Option<&Entry>, action_id: &'static str) -> ActionResult {
         let (name, link, open_with, window) = match entry {
             Some(e) => (
-                e.name.as_str(),
+                &*e.name,
                 e.link.as_str(),
                 e.open_with.as_str(),
                 e.window.as_str(),
@@ -364,40 +346,33 @@ impl Plugin for Quicklinks {
         *self = Self::new(cfg.subtables(ID), self.aliases.clone());
     }
 
-    fn query(&mut self, q: &str, out: &mut Vec<ResultItem>) {
-        let query = fuzzy::fold_case(q);
-        let query_str: String = query.iter().collect();
+    fn query(&mut self, q: &Query, out: &mut Vec<ResultItem>) {
+        let ranker = self.aliases.ranker(q);
         for e in &self.entries {
-            let alias = self.alias_of(&e.slug);
-            let alias_hit = alias.as_deref() == Some(query_str.as_str());
-            let fuzzy_score = fuzzy::score(&query, &e.name_folded, &e.bonus);
-            if fuzzy_score.is_none() && !alias_hit {
-                continue;
+            if let Some((score, alias)) = ranker.rank(&e.matched, &e.slug) {
+                out.push(e.item(alias, score));
             }
-            let score = fuzzy_score.unwrap_or(0) + if alias_hit { ALIAS_BOOST } else { 0 };
-            out.push(e.item(alias.as_deref(), score));
         }
-        if let Some(score) = fuzzy::score(&query, &self.create_folded, &self.create_bonus) {
+        drop(ranker);
+        if let Some(score) = self.create.score(q) {
             out.push(self.create_item(score));
         }
     }
 
     fn item_for(&mut self, payload: &str) -> Option<ResultItem> {
-        self.find(payload).map(|e| self.make_item(e, 0))
+        self.find(payload)
+            .map(|e| e.item(self.aliases.of(&e.slug), 0))
     }
 
     fn browse(&mut self, limit: usize, out: &mut Vec<ResultItem>) {
-        let mut added = 0;
-        for e in &self.entries {
-            if added == limit {
-                break;
-            }
-            if out.iter().any(|i| i.plugin == ID && i.payload == e.slug) {
-                continue;
-            }
-            out.push(self.make_item(e, 0));
-            added += 1;
-        }
+        let placed = placed(out, ID);
+        out.extend(
+            self.entries
+                .iter()
+                .filter(|e| !placed.contains(&e.slug))
+                .take(limit)
+                .map(|e| e.item(self.aliases.of(&e.slug), 0)),
+        );
     }
 
     fn arguments(&self, item: &ResultItem) -> Vec<Argument> {
@@ -407,14 +382,14 @@ impl Plugin for Quicklinks {
     }
 
     fn activate(&mut self, item: &ResultItem, args: &[String]) -> ActionResult {
-        if item.payload == CREATE_PAYLOAD {
+        if *item.payload == *CREATE_PAYLOAD {
             return Self::form("New Quicklink", None, "create");
         }
         self.run(&item.payload, args, None, false)
     }
 
     fn actions(&self, item: &ResultItem) -> Vec<Action> {
-        if item.payload == CREATE_PAYLOAD {
+        if *item.payload == *CREATE_PAYLOAD {
             return vec![Action {
                 id: "create",
                 label: CREATE_LABEL.to_string(),
@@ -449,7 +424,7 @@ impl Plugin for Quicklinks {
             id: "delete",
             label: "Delete Quicklink".to_string(),
         });
-        if let Some(alias) = self.alias_of(&item.payload) {
+        if let Some(alias) = self.aliases.of(&item.payload) {
             actions.push(Action {
                 id: "remove_alias",
                 label: format!("Remove Alias \u{201c}{alias}\u{201d}"),
@@ -477,7 +452,7 @@ impl Plugin for Quicklinks {
                 self.entries.retain(|e| e.slug != item.payload);
                 // Its alias would otherwise linger in the config, pointing
                 // at nothing.
-                if self.alias_of(&item.payload).is_some() {
+                if self.aliases.of(&item.payload).is_some() {
                     self.aliases.remove(&item.payload);
                     config::remove_alias_file(&item.payload);
                 }
@@ -551,7 +526,7 @@ impl Plugin for Quicklinks {
 
         let slug = match action_id {
             // Reuse the existing slug so renaming preserves launch history.
-            "edit" if self.find(&item.payload).is_some() => item.payload.clone(),
+            "edit" if self.find(&item.payload).is_some() => item.payload.to_string(),
             _ => self.free_slug(&name),
         };
         self.save(slug, name, link, open_with, window);
@@ -572,6 +547,7 @@ fn open(link: &str, open_with: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::ALIAS_BOOST;
 
     fn arg(name: &str, required: bool) -> Argument {
         Argument {
@@ -612,8 +588,8 @@ mod tests {
         q.aliases.set("d", "docs");
         // The alias alone finds it, ranked above anything fuzzy.
         let mut out = Vec::new();
-        q.query("d", &mut out);
-        assert_eq!(out.first().map(|i| i.payload.as_str()), Some("docs"));
+        q.query(&Query::new("d"), &mut out);
+        assert_eq!(out.first().map(|i| &*i.payload), Some("docs"));
         assert!(out[0].score >= ALIAS_BOOST);
         assert_eq!(out[0].badge.as_deref(), Some("d"));
         // Actions: no "Create" on an existing quicklink; alias actions present.
@@ -687,29 +663,29 @@ mod tests {
             ("blank", &[("name", "Blank"), ("link", "   ")]),
         ]);
         assert_eq!(q.entries.len(), 1);
-        assert_eq!(q.entries[0].slug, "good");
+        assert_eq!(&*q.entries[0].slug, "good");
     }
 
     #[test]
     fn name_falls_back_to_the_slug() {
         let q = ql(&[("my-link", &[("link", "https://x.dev")])]);
-        assert_eq!(q.entries[0].name, "my-link");
+        assert_eq!(&*q.entries[0].name, "my-link");
     }
 
     #[test]
     fn query_matches_names_and_offers_the_create_row() {
         let mut q = ql(&[("gh", &[("name", "Search GitHub"), ("link", "https://g")])]);
         let mut out = Vec::new();
-        q.query("github", &mut out);
+        q.query(&Query::new("github"), &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].payload, "gh");
+        assert_eq!(&*out[0].payload, "gh");
 
         out.clear();
-        q.query("create", &mut out);
-        assert!(out.iter().any(|i| i.payload == CREATE_PAYLOAD));
+        q.query(&Query::new("create"), &mut out);
+        assert!(out.iter().any(|i| *i.payload == *CREATE_PAYLOAD));
 
         out.clear();
-        q.query("zzzz", &mut out);
+        q.query(&Query::new("zzzz"), &mut out);
         assert!(out.is_empty());
     }
 
@@ -734,7 +710,7 @@ mod tests {
         let mut out = vec![q.item_for("a").unwrap()];
         q.browse(8, &mut out);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[1].payload, "b");
+        assert_eq!(&*out[1].payload, "b");
     }
 
     #[test]

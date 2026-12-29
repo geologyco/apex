@@ -35,10 +35,10 @@ fn parse_key(s: &str) -> Option<u32> {
         (Some(c @ '0'..='9'), None) => return Some(0x30 + (c as u32 - '0' as u32)),
         _ => {}
     }
-    if let Some(n) = s.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
-        if (1..=24).contains(&n) {
-            return Some(0x70 + n - 1);
-        }
+    if let Some(n) = s.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + n - 1);
     }
     match s.as_str() {
         "space" => Some(0x20),
