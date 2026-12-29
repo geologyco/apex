@@ -240,6 +240,12 @@ impl Canvas {
         }
     }
 
+    /// Let go of what is quick to make again, while there is no window.
+    pub fn rest(&mut self) {
+        self.icons = HashMap::new();
+        self.pixels = null_mut();
+    }
+
     /// Start drawing the part of a frame that is in `band`: what is there
     /// goes, and `background` takes its place, but for the window's corners.
     /// False when there is nothing to draw it on.

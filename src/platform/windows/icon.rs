@@ -6,7 +6,7 @@
 //! websites). All end up as premultiplied BGRA in a [`crate::plugin::Icon`],
 //! which is device-independent and so survives render-target recreation.
 
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{E_NOTIMPL, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
@@ -57,7 +57,7 @@ pub fn from_shell_item(item: &IShellItem) -> Option<Icon> {
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
-        let pixels = from_hbitmap(hbmp);
+        let pixels = from_hbitmap(hbmp).map(premultiply);
         let _ = DeleteObject(hbmp.into());
         pixels.map(Pixels::icon)
     }
@@ -130,6 +130,9 @@ unsafe fn picture(bytes: &[u8]) -> windows::core::Result<Icon> {
         let stream = wic.CreateStream()?;
         stream.InitializeFromMemory(bytes)?;
         if bytes.trim_ascii_start().starts_with(b"<") {
+            if bytes.windows(6).any(|w| w == b"<style") {
+                return Err(E_NOTIMPL.into());
+            }
             return svg(&wic, &stream);
         }
         let null = std::ptr::null();
@@ -179,7 +182,8 @@ unsafe fn picture(bytes: &[u8]) -> windows::core::Result<Icon> {
     }
 }
 
-/// Direct2D reads those, and the imaging library does not.
+/// Direct2D reads those, and the imaging library does not. It knows nothing of
+/// style sheets, without which one that has them may come out all black.
 unsafe fn svg(wic: &IWICImagingFactory, stream: &IStream) -> windows::core::Result<Icon> {
     let side = ICON_PX as u32;
     let size = D2D_SIZE_F {
@@ -303,11 +307,9 @@ unsafe fn from_hbitmap(hbmp: HBITMAP) -> Option<Pixels> {
     }
 }
 
-/// Icon colour bitmaps carry *straight* alpha, but Direct2D - and the rest of
-/// this pipeline - expects it premultiplied.
-///
-/// Only needed for `HICON` sources; `IShellItemImageFactory` already returns
-/// premultiplied pixels.
+/// Icon colour bitmaps carry *straight* alpha, those of the shell too, but
+/// Direct2D - and the rest of this pipeline - expects it premultiplied. Taken
+/// for that, their edges are too bright.
 fn premultiply(mut icon: Pixels) -> Pixels {
     let (pixels, _) = icon.bgra.as_chunks_mut::<4>();
     // Legacy icons have no alpha channel at all, leaving it uniformly zero.

@@ -1338,8 +1338,6 @@ unsafe fn show(hwnd: HWND) {
             Some(a) => {
                 a.dpi = 96.0 * scale;
                 a.caret_visible = true;
-                // The renderer was dropped on hide, so a theme change is
-                // picked up simply by choosing the palette again here.
                 a.look.dark = a.forced_dark.unwrap_or_else(|| !system_light_theme());
                 a.summon = a.animate.then(std::time::Instant::now);
                 a.refresh_on_show();
@@ -1532,12 +1530,7 @@ unsafe fn hide(hwnd: HWND) {
             let _ = ReleaseCapture();
         }
         if let Some(app) = app_mut(hwnd) {
-            app.summon = None;
-            // Fresh query next time the launcher opens.
-            app.clear_query();
-            // Drop the whole renderer (factories included) so the process
-            // returns to baseline memory while hidden.
-            app.renderer = None;
+            app.dismissed();
         }
         BUSY.store(false, Relaxed);
     }

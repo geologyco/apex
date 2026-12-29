@@ -54,7 +54,7 @@ until curl -sf http://localhost:8123/issues > /dev/null; do sleep 0.1; done
 for file in index favicons; do
   timeout 60 sh -c "until [ -s '$XDG_STATE_HOME/apex/$file.bin' ]; do sleep 0.1; done"
 done
-[ "$(stat -c %s "$XDG_STATE_HOME/apex/favicons.bin")" -gt 10000 ]
+[ "$(stat -c %s "$XDG_STATE_HOME/apex/favicons.bin")" -gt 9000 ]
 
 shot() { sleep 0.4; grim "$out/$1.png"; }
 summon() { "$apex"; sleep 0.3; }

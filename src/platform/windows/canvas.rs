@@ -190,6 +190,13 @@ impl Canvas {
         }
     }
 
+    /// Let go of the pixels and the icons, while there is no window. The
+    /// letters drawn so far stay, in the factory: drawing them again would
+    /// be half of a summon, and they are about a megabyte.
+    pub fn rest(&mut self) {
+        self.target = None;
+    }
+
     /// Make sure a target of the right size exists.
     ///
     /// The DIB is the window's size in physical pixels, so any change of

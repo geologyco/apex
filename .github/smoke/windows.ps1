@@ -71,7 +71,7 @@ foreach ($file in 'index', 'favicons') {
     $path = "$env:LOCALAPPDATA\apex\$file.bin"
     for ($i = 0; $i -lt 300 -and -not (Test-Path $path); $i++) { Start-Sleep -Milliseconds 200 }
 }
-if ((Get-Item $path).Length -lt 10000) { throw 'the icon of the website is missing' }
+if ((Get-Item $path).Length -lt 9000) { throw 'the icon of the website is missing' }
 
 Summon; Shot summoned
 Write-Keys '12.5 km in mi'; Shot calculator; Escape

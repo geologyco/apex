@@ -470,11 +470,7 @@ impl Shell {
         self.repeat = None;
         self.compose = None;
         self.arriving.retain(|a| !a.paste);
-        self.app.scrollbar_release();
-        self.app.summon = None;
-        // Fresh query next time the launcher opens.
-        self.app.clear_query();
-        self.app.renderer = None;
+        self.app.dismissed();
     }
 
     fn redraw(&mut self) {
