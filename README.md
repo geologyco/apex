@@ -25,7 +25,7 @@
 
 - **Native.** Win32 and Direct2D on Windows, AppKit and Core Graphics on macOS,
   Wayland and Cairo on Linux. No Electron, no web view, no runtime.
-- **Small.** One program of 1 to 1.5 MB, and 6 to 20 MB of memory while it waits.
+- **Small.** One program of 1 to 2 MB, and 6 to 25 MB of memory while it waits.
 - **Fast.** A summon is a few milliseconds of work, and a typed letter a few
   microseconds. CI fails when either gets slower.
 - **Yours.** One `config.toml` that it never rewrites behind your back. No account,
@@ -36,7 +36,7 @@
 | | |
 |---|---|
 | **Apps** | Every installed app by any part of its name. What you open often comes first. |
-| **Quicklinks** | Links, folders and programs by a name of your own, with arguments typed right in the search bar. Raycast's links work as they are. |
+| **Quicklinks** | Links, folders and programs by a name of your own, with arguments typed right in the search bar. They are written as in Raycast, so yours copy straight over. |
 | **Calculator** | `20% of 150`, `12.5 km in mi`, `0xff in bin`: answered as you type. |
 | **Switch Windows** | Jump to an open window by its title. |
 | **Clipboard history** | The last 100 texts you copied, in memory only. Off until you ask for it. |
@@ -125,10 +125,10 @@ GitHub's virtual machines:
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| The program | 1.1 MB | 1.0 MB | 1.5 MB |
-| Memory while hidden, after using all of it | 10.5 MB | 20 MB | 5.7 MB |
-| Work for a typed letter, with 1,000 apps | 13 µs | 16 µs | 12 µs |
-| Work for a summon | 3.7 ms | 1.5 ms | 0.7 ms |
+| The program | 1.1 MB | 2.0 MB, for both chips | 1.5 MB |
+| Memory while hidden, after using all of it | 10 MB | 22 MB | 6 MB |
+| Work for a typed letter, with 1,000 apps | 14 µs | 19 µs | 11 µs |
+| Work for a summon | 4 ms | 2 ms | 0.6 ms |
 
 How that is done is in
 [the architecture](https://github.com/shivajreddy/apex/blob/main/docs/ARCHITECTURE.md),

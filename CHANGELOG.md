@@ -27,9 +27,9 @@ Apex now runs on macOS 11 and later, and Linux is in a release for the first tim
 
 | | Before | v0.7.0 |
 |---|---|---|
-| Hotkey to window, on Windows | 12.0 ms | 7.2 ms |
-| Memory while hidden, on Windows | 9.9 MB | 7.6 MB |
-| Work for a typed letter, with 300 apps | 56 µs | 8 µs |
+| Hotkey to window, on Windows | 12 ms | 8 ms |
+| Memory once hidden again, on Windows | 10 MB | 7.6 MB |
+| Work for a typed letter, with 300 apps | 53 µs | 10 µs |
 
 ### Good to know
 
