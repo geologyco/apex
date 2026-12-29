@@ -164,11 +164,6 @@ pub mod c {
     unsafe extern "C" {
         pub fn g_object_unref(object: *mut c_void);
     }
-
-    #[link(name = "glib-2.0")]
-    unsafe extern "C" {
-        pub fn g_free(memory: *mut c_void);
-    }
 }
 use c::*;
 

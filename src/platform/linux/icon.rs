@@ -37,15 +37,18 @@ pub fn stock(which: Stock) -> Option<Icon> {
     Some(Icon::glyph(which))
 }
 
+/// What a PNG begins with.
+const PNG: &[u8] = b"\x89PNG";
+
 /// Apex's own icon: the PNG of 48 pixels in `apex.ico`.
 pub fn app() -> Option<Icon> {
-    static PNG: [u8; 4073] = *include_bytes!("../../../assets/apex.ico")
+    static OWN: [u8; 4073] = *include_bytes!("../../../assets/apex.ico")
         .split_at(4569)
         .1
         .first_chunk()
         .unwrap();
 
-    png(&PNG)
+    png(&OWN)
 }
 
 fn png(bytes: &[u8]) -> Option<Icon> {
@@ -66,9 +69,10 @@ fn png(bytes: &[u8]) -> Option<Icon> {
     scaled(unsafe { cairo_image_surface_create_from_png_stream(read, closure.cast()) })
 }
 
-/// A picture in any of the formats that websites have theirs in.
+/// A picture in one of the formats that websites have theirs in: PNG, SVG or
+/// ICO.
 pub fn decode(bytes: &[u8]) -> Option<Icon> {
-    if bytes.starts_with(b"\x89PNG") {
+    if bytes.starts_with(PNG) {
         return png(bytes);
     }
     if bytes.trim_ascii_start().starts_with(b"<") {
@@ -78,53 +82,84 @@ pub fn decode(bytes: &[u8]) -> Option<Icon> {
             svg(open(bytes.as_ptr(), bytes.len(), null_mut()))
         };
     }
-    png(&to_png(bytes)?)
+    ico(bytes)
 }
 
-/// The rest of the formats, by way of the library that GTK reads them with.
-fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    const PIXBUF: &CStr = c"libgdk_pixbuf-2.0.so.0";
-    type New = unsafe extern "C" fn() -> *mut c_void;
-    type Write = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int;
-    type Close = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int;
-    type Get = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-    type Save = unsafe extern "C" fn(
-        *mut c_void,
-        *mut *mut u8,
-        *mut usize,
-        *const c_char,
-        *mut *mut c_char,
-        *mut *mut c_char,
-        *mut *mut c_void,
-    ) -> c_int;
-    unsafe {
-        let new: New = function(PIXBUF, c"gdk_pixbuf_loader_new")?;
-        let write: Write = function(PIXBUF, c"gdk_pixbuf_loader_write")?;
-        let close: Close = function(PIXBUF, c"gdk_pixbuf_loader_close")?;
-        let get: Get = function(PIXBUF, c"gdk_pixbuf_loader_get_pixbuf")?;
-        let save: Save = function(PIXBUF, c"gdk_pixbuf_save_to_bufferv")?;
-        let loader = new();
-        let read = write(loader, bytes.as_ptr(), bytes.len(), null_mut()) != 0;
-        // It has to be closed in any case.
-        let read = close(loader, null_mut()) != 0 && read;
-        let (mut png, mut size) = (null_mut(), 0);
-        let none = null_mut();
-        let picture = if read { get(loader) } else { null_mut() };
-        let done = !picture.is_null()
-            && save(
-                picture,
-                &mut png,
-                &mut size,
-                c"png".as_ptr(),
-                none,
-                none,
-                null_mut(),
-            ) != 0;
-        let copy = done.then(|| std::slice::from_raw_parts(png, size).to_vec());
-        g_free(png.cast());
-        g_object_unref(loader);
-        copy
+/// Of the pictures in an `.ico`, the smallest that is large enough, or the
+/// largest there is.
+fn ico(bytes: &[u8]) -> Option<Icon> {
+    let entries = bytes.strip_prefix(b"\0\0\x01\0")?.get(2..)?.as_chunks().0;
+    let best = entries
+        .iter()
+        .take(bytes[4] as usize)
+        .min_by_key(|entry: &&[u8; 16]| {
+            // A 0 stands for 256. Of two as large, the one of more colours.
+            let side = entry[0].wrapping_sub(1) as u32 + 1;
+            (PX.saturating_sub(side), side, u8::MAX - entry[6])
+        })?;
+    let picture = bytes.get(number(best, 12)?..)?;
+    if picture.starts_with(PNG) {
+        png(picture)
+    } else {
+        bitmap(picture)
     }
+}
+
+/// The four bytes at `at`, as a number.
+fn number(bytes: &[u8], at: usize) -> Option<usize> {
+    let four = bytes.get(at..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*four) as usize)
+}
+
+/// A bitmap as an `.ico` has them: from the bottom up, and then a bit for each
+/// pixel that says whether it is clear.
+fn bitmap(bytes: &[u8]) -> Option<Icon> {
+    let (width, height) = (number(bytes, 4)?, number(bytes, 8)? / 2);
+    let bits = *bytes.get(14)? as usize;
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+        return None;
+    }
+    let colours = match number(bytes, 32)? {
+        _ if bits > 8 => 0,
+        0 => 1 << bits,
+        some => some.min(256),
+    };
+    let (palette, pixels) = bytes
+        .get(number(bytes, 0)?..)?
+        .split_at_checked(colours * 4)?;
+    // Each row fills up to a multiple of four bytes.
+    let row = |bits: usize| (width * bits).div_ceil(32) * 4;
+    let (pixels, clear) = pixels.split_at_checked(row(bits) * height)?;
+    // One with an alpha of its own need not have those bits.
+    let alpha = bits == 32 && pixels.iter().skip(3).step_by(4).any(|a| *a > 0);
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let from = &pixels[y * row(bits)..];
+            let bit = |of: &[u8], bits: usize| {
+                let past = 8 - bits - x * bits % 8;
+                of[x * bits / 8] as usize >> past & ((1 << bits) - 1)
+            };
+            let colour = match bits {
+                32 => &from[x * 4..],
+                24 => &from[x * 3..],
+                1 | 4 | 8 => palette.get(bit(from, bits) * 4..)?,
+                _ => return None,
+            };
+            let solid = match clear.get(y * row(1)..).filter(|c| c.len() >= row(1)) {
+                _ if alpha => colour[3],
+                Some(clear) if bit(clear, 1) == 1 => 0,
+                _ => 255,
+            };
+            let part = |c: &u8| (*c as u32 * solid as u32 / 255) as u8;
+            bgra.extend(colour.get(..3)?.iter().map(part));
+            bgra.push(solid);
+        }
+    }
+    let (width, height) = (width as c_int, height as c_int);
+    scaled(unsafe {
+        cairo_image_surface_create_for_data(bgra.as_mut_ptr(), ARGB32, width, height, width * 4)
+    })
 }
 
 /// The icon for a file in a source folder. Only scripts have one; the rest

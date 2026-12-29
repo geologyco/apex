@@ -502,6 +502,57 @@ mod tests {
         assert_eq!(*finished(blue).bgra(), before);
     }
 
+    /// An `.ico` with one picture of 16 pixels a side, in this many bits to
+    /// a pixel: blue above and red below, and clear in the bottom row.
+    fn ico(bits: u8) -> Vec<u8> {
+        let (blue, red) = ([255, 60, 20, 0], [20, 40, 230, 0]);
+        let mut picture = Vec::new();
+        for number in [40, 16, 32, 1 | (bits as u32) << 16, 0, 0, 0, 0, 0, 0] {
+            picture.extend(number.to_le_bytes());
+        }
+        if bits == 4 {
+            picture.extend([blue, red].concat());
+            picture.resize(40 + 16 * 4, 0);
+        }
+        // From the bottom up.
+        for y in 0..16 {
+            let colour = if y < 8 { red } else { blue };
+            picture.extend(match bits {
+                4 => vec![if y < 8 { 0x11 } else { 0 }; 8],
+                _ => colour[..bits as usize / 8].repeat(16),
+            });
+        }
+        for y in 0..16 {
+            picture.extend(if y == 0 { [255, 255, 0, 0] } else { [0; 4] });
+        }
+        let mut file = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, bits, 0];
+        file.extend((picture.len() as u32).to_le_bytes());
+        file.extend(22u32.to_le_bytes());
+        file.extend(picture);
+        file
+    }
+
+    #[test]
+    fn icons_are_read_whatever_their_colours_are_kept_as() {
+        for bits in [4, 24, 32] {
+            let icon = crate::icon::decode(&ico(bits)).unwrap_or_else(|| panic!("{bits} bits"));
+            let side = icon.width as usize;
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 6);
+            let (top, low) = (
+                pixel(&icon, side / 2, side / 4),
+                pixel(&icon, side / 2, side * 3 / 4),
+            );
+            assert!(near(top, [255, 60, 20, 255]), "{bits} bits: {top:?}");
+            assert!(near(low, [20, 40, 230, 255]), "{bits} bits: {low:?}");
+            assert!(pixel(&icon, side / 2, side - 1)[3] < 80, "{bits} bits");
+        }
+        // Cut short anywhere, it is no icon, and no more than that.
+        let whole = ico(4);
+        for end in 0..whole.len() {
+            let _ = crate::icon::decode(&whole[..end]);
+        }
+    }
+
     #[test]
     fn this_system_reads_what_websites_have() {
         let ico = include_bytes!("../assets/apex.ico");
