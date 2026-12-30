@@ -42,7 +42,7 @@ jobs:
       - name: The package for crates.io builds
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcairo2-dev libpango1.0-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
           cargo package --locked
 
   build:
@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libcairo2-dev libpango1.0-dev libxkbcommon-dev librsvg2-2 fonts-inter
+            libxkbcommon-dev libpangocairo-1.0-0 librsvg2-2 fonts-inter
       - run: cargo test --locked
       - name: Build and pack it
         env:

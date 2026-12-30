@@ -89,7 +89,7 @@ GNOME does not.
 cargo install --git https://github.com/shivajreddy/apex
 ```
 
-On Linux this takes a C compiler and the headers of cairo, pango and xkbcommon.
+On Linux this takes a C compiler and the headers of xkbcommon.
 
 ### Update
 
@@ -137,9 +137,9 @@ and what comes next in
 ## Build it
 
 ```sh
-sudo pacman -S --needed base-devel cairo pango libxkbcommon librsvg     # Arch
-sudo apt install build-essential libcairo2-dev libpango1.0-dev libxkbcommon-dev librsvg2-2
-sudo dnf install gcc cairo-devel pango-devel libxkbcommon-devel librsvg2
+sudo pacman -S --needed base-devel libxkbcommon pango librsvg     # Arch
+sudo apt install build-essential libxkbcommon-dev libpangocairo-1.0-0 librsvg2-2
+sudo dnf install gcc libxkbcommon-devel pango librsvg2
 
 cargo build --release
 ```

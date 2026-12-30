@@ -2,6 +2,10 @@
 //! desktop has. The few functions apex needs of them are declared here, in
 //! place of the dozen crates their bindings come as.
 //!
+//! They are loaded on first use, with the thirty libraries that they need: a
+//! key runs `apex` to say that the one that waits should show, and that would
+//! spend most of its time on loading what it never draws with.
+//!
 //! The scene is drawn straight into memory shared with the compositor (see
 //! `window::Frames`), which blends it over what is behind the window. Any
 //! blur there is the compositor's own.
@@ -35,6 +39,8 @@ pub type Error = std::convert::Infallible;
 
 pub mod c {
     use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void};
+
+    use crate::platform::unix::library::on_first_use;
 
     macro_rules! opaque {
         ($($name:ident)*) => { $(#[repr(C)] pub struct $name { _private: [u8; 0] })* };
@@ -76,8 +82,7 @@ pub mod c {
 
     pub type ReadFn = unsafe extern "C" fn(*mut c_void, *mut c_uchar, c_uint) -> c_int;
 
-    #[link(name = "cairo")]
-    unsafe extern "C" {
+    on_first_use! { c"libcairo.so.2" {
         pub fn cairo_create(surface: *mut Surface) -> *mut Cairo;
         pub fn cairo_destroy(cr: *mut Cairo);
         pub fn cairo_save(cr: *mut Cairo);
@@ -119,10 +124,9 @@ pub mod c {
         pub fn cairo_font_options_destroy(options: *mut Options);
         pub fn cairo_font_options_set_antialias(options: *mut Options, antialias: c_int);
         pub fn cairo_font_options_set_hint_metrics(options: *mut Options, metrics: c_int);
-    }
+    }}
 
-    #[link(name = "pango-1.0")]
-    unsafe extern "C" {
+    on_first_use! { c"libpango-1.0.so.0" {
         pub fn pango_font_map_create_context(map: *mut FontMap) -> *mut Context;
         pub fn pango_context_set_round_glyph_positions(context: *mut Context, round: c_int);
         pub fn pango_font_description_from_string(name: *const c_char) -> *mut FontDesc;
@@ -151,19 +155,17 @@ pub mod c {
             index: *mut c_int,
             trailing: *mut c_int,
         ) -> c_int;
-    }
+    }}
 
-    #[link(name = "pangocairo-1.0")]
-    unsafe extern "C" {
+    on_first_use! { c"libpangocairo-1.0.so.0" {
         pub fn pango_cairo_font_map_get_default() -> *mut FontMap;
         pub fn pango_cairo_context_set_font_options(context: *mut Context, options: *const Options);
         pub fn pango_cairo_show_layout(cr: *mut Cairo, layout: *mut Layout);
-    }
+    }}
 
-    #[link(name = "gobject-2.0")]
-    unsafe extern "C" {
+    on_first_use! { c"libgobject-2.0.so.0" {
         pub fn g_object_unref(object: *mut c_void);
-    }
+    }}
 }
 use c::*;
 

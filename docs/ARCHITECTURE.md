@@ -69,6 +69,9 @@ the instant it is wanted. What follows from that:
   `apex --index` does it, writes a file, and is gone; `apex --favicons` does
   the same for the icons of websites. The launcher reads the names from that
   file, and an icon only once its row is on screen.
+- **Nothing is loaded before it is needed.** On Linux a key runs `apex` to tell
+  the one that waits to show itself. It never draws, so Cairo, Pango and the
+  thirty libraries they bring are loaded with the first call of each.
 - **Nothing is made on a key press that can be shared.** Texts and icons of
   rows are `Arc`s, names are lowered and split once, and matching a name takes
   no memory.
