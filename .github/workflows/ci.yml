@@ -43,6 +43,11 @@ jobs:
             sway swaybg grim wtype wl-clipboard foot
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check what the website runs
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-wasip1
+          cargo clippy --locked --target wasm32-wasip1 -- -D warnings
       - run: cargo test --locked
       - name: Hold it to its time budget
         if: ${{ !cancelled() }}

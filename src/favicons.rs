@@ -102,7 +102,7 @@ impl Favicons {
         let now = Instant::now();
         self.asked.extend(wanted.iter().map(|p| (p.clone(), now)));
         let (tx, rx) = channel();
-        std::thread::spawn(move || {
+        crate::platform::aside(move || {
             if let Some(all) = update(&pages, wanted) {
                 // Ignored if the plugin is gone.
                 let _ = tx.send(all);

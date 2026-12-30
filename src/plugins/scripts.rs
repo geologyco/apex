@@ -107,7 +107,7 @@ impl View {
     fn open(script: &str) -> Self {
         let running = script::read(script).map(|(printed, reading)| {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            crate::platform::aside(move || {
                 let mut bytes = Vec::new();
                 let _ = printed.take(MAX_PRINTED).read_to_end(&mut bytes);
                 let text = String::from_utf8_lossy(&bytes);
@@ -355,7 +355,7 @@ impl Plugin for Scripts {
 /// drive never holds up the launcher.
 fn spawn_scan(folders: Vec<String>) -> Receiver<Vec<Entry>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::platform::aside(move || {
         // Ignored if the receiver is gone: a later reload supersedes this.
         let _ = tx.send(scan(&folders));
         crate::window::list_changed();

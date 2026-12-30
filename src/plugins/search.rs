@@ -88,7 +88,7 @@ enum Rebuild {
 /// costs the memory the helper exists to save, but apex keeps working.
 fn spawn_index(rebuild: Rebuild) -> Receiver<Vec<AppEntry>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::platform::aside(move || {
         if rebuild == Rebuild::IfStale && !appindex::is_stale() {
             return;
         }

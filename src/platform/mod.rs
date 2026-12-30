@@ -15,10 +15,24 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use self::macos::*;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_family = "wasm")]
+mod web;
+#[cfg(target_family = "wasm")]
+pub use self::web::*;
+
+#[cfg(not(any(windows, target_os = "macos", target_family = "wasm")))]
 mod linux;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_family = "wasm")))]
 pub use self::linux::*;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 mod unix;
+
+/// Do something slow without the window having to wait. A web page has but one
+/// thread, and nothing slow to do.
+pub fn aside(work: impl FnOnce() + Send + 'static) {
+    #[cfg(target_family = "wasm")]
+    work();
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::spawn(work);
+}

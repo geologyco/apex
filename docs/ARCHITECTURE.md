@@ -1,7 +1,7 @@
 # Architecture
 
-Apex is one small native program per system, built from one portable core and
-one folder of code for each system. The build picks the folder, so nothing is
+Apex is one native program per system, built from one portable core and one
+folder of code for each system. The build picks the folder, so nothing is
 looked up at run time and no system carries the code of another.
 
 ```text
@@ -21,6 +21,7 @@ src/
     linux/    Wayland, Cairo, Pango
     macos/    AppKit, Core Graphics, Core Text
     unix/     what the last two have in common
+    web/      a page: WebAssembly and a canvas, for the website
 ```
 
 Everything outside `platform/` is portable and tested without a window.
@@ -58,7 +59,7 @@ and one with the line `# apex: list` is an extension: what it prints becomes a
 list to pick from. It runs only once it is opened, in a process of its own, so
 it can neither slow Apex down nor take it with it.
 
-## Staying small and fast
+## Staying fast and light
 
 A launcher is idle for all but a few seconds of the day, and has to be there in
 the instant it is wanted. What follows from that:
@@ -73,8 +74,9 @@ the instant it is wanted. What follows from that:
   no memory.
 - **Only what changed is drawn.** A blink of the caret redraws the search bar,
   a wheel turn the list.
-- **Hidden, it keeps only what a summon would have to wait for:** the fonts.
-  Pictures, icons on screen and the results go.
+- **Hidden, it keeps only what a summon would have to wait for:** the fonts,
+  and on Windows the first frame, which is drawn ahead. Icons on screen and
+  the results go.
 - **No waking up.** The caret's timer runs while the window is up. On Linux and
   Windows the system tells of a copied text; macOS has to be asked, so there a
   timer runs while the clipboard history is on, and only then.
@@ -109,6 +111,16 @@ same names everywhere (`crate::launch`, `crate::icon`, ...).
 For drawing it has to be able to hand out the pixels of a frame in the tests
 (`without_window`, `drawn`); [`scene/tests.rs`](../src/scene/tests.rs) then
 checks it against the others.
+
+`web/` is Apex for [its website](https://shiva.computer/apex), where visitors
+try it. The system it runs on is [`page.js`](../src/platform/web/page.js):
+files in memory, a clock, and a canvas for a window. The apps and windows it
+finds are samples, and what a page cannot do, like starting an app, it says
+instead. The website has a copy of `page.js` and of what this builds:
+
+```sh
+cargo build --release --target wasm32-wasip1
+```
 
 To see a scene without starting Apex, as pictures in `target/pictures`:
 

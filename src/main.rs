@@ -1,5 +1,7 @@
 // No console window in release; keep one in debug for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// What only the window of a real system needs is still compiled for the page.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 /// Debug-only logging to stderr; compiled out entirely in release
 /// (arguments are still name-checked so builds stay warning-free).
