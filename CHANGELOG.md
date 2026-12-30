@@ -4,6 +4,31 @@ What is new in each version.
 
 <!-- One line to a paragraph: this becomes the release notes, where GitHub keeps line breaks. -->
 
+## v0.7.1: Opens sooner on Windows and Linux, and takes half the memory on a Mac
+
+### Faster and lighter
+
+| | v0.7.0 | v0.7.1 |
+|---|---|---|
+| Hotkey to window, on Windows | 8.4 ms | 3.4 ms |
+| The same, the first time after Apex started | 98 ms | 4 ms |
+| Key to window, on Linux | 18.6 ms | 10.1 ms |
+| Memory on macOS, with what it runs for Apex | 40 MB | 20 MB |
+
+- On Windows the next window is drawn ahead, while Apex is hidden.
+- On Linux the command that your key runs no longer loads what only drawing needs, which was most of its time.
+- On macOS the system no longer looks for codes from Messages and Mail to fill into the search bar. That took three helpers, with more memory than Apex itself.
+
+### Fixed
+
+- On Linux the list crept along under two fingers on a touchpad.
+
+### Good to know
+
+- You can [try Apex in your browser](https://shiva.computer/apex) now: the page runs Apex itself.
+- [How it compares](https://github.com/shivajreddy/apex/tree/main/compare) to Raycast and Switchblade is measured, with the code to do it yourself.
+- To build it on Linux you no longer need the headers of cairo and pango.
+
 ## v0.7.0: macOS and Linux, a calculator, window switcher, clipboard history and extensions
 
 ### On every system

@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Launch at the speed of thought</b><br>
-  A small, native launcher for Windows, macOS and Linux.
+  The fastest, lightest launcher for Windows, macOS and Linux, with everything built in.
 </p>
 
 <p align="center">
@@ -23,11 +23,16 @@
   </picture>
 </p>
 
+- **The fastest.** Its window is there 3 ms after the hotkey on Windows, sooner than
+  Raycast's or Switchblade's on every system: [measured](#fast-and-light), with
+  the code to check it. A typed letter takes it microseconds, and CI fails when
+  anything gets slower.
+- **The lightest.** One program of 1 to 2 MB, and 6 to 20 MB of memory while it
+  waits. Raycast takes 220 MB or more.
+- **Everything built in.** Apps, links, windows, clipboard, sums, scripts and
+  extensions, with nothing to add and nothing to sign in to.
 - **Native.** Win32 and Direct2D on Windows, AppKit and Core Graphics on macOS,
   Wayland and Cairo on Linux. No Electron, no web view, no runtime.
-- **Small.** One program of 1 to 2 MB, and 6 to 25 MB of memory while it waits.
-- **Fast.** A summon is a few milliseconds of work, and a typed letter a few
-  microseconds. CI fails when either gets slower.
 - **Yours.** One `config.toml` that it never rewrites behind your back. No account,
   no telemetry.
 
@@ -117,10 +122,27 @@ gh pr list -R shivajreddy/apex --json title,number,url \
 Save it in a script folder as `pull requests.sh`, and type `pull`. The guide says
 [how it works](https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md#extensions).
 
-## Small and fast
+## Fast and light
 
-Measured by [CI](https://github.com/shivajreddy/apex/actions/workflows/ci.yml) on
-GitHub's virtual machines:
+Next to other launchers, each installed the way its users get it and measured
+from outside by the same code:
+
+| | | Apex | Switchblade | Raycast |
+|---|---|---|---|---|
+| **Windows** | Hotkey to window | **3.4 ms** | 8.8 ms | 6.5 ms |
+|  | Memory while hidden | **9.5 MB** | 172 MB | 396 MB |
+|  | On disk | **1.1 MB** | 15 MB | 589 MB |
+| **macOS** | Hotkey to window | **23 ms** | 34 ms | 54 ms |
+|  | Memory while hidden | **20 MB** | 54 MB | 220 MB |
+|  | On disk | **1.4 MB** | 15 MB | 296 MB |
+| **Linux** | Key to window | **11 ms** | 28 ms | no version |
+|  | Memory while hidden | **5.9 MB** | 48 MB |  |
+|  | On disk | **1.5 MB** | 20 MB |  |
+
+[How that was measured](https://github.com/shivajreddy/apex/tree/main/compare), and
+how to do it yourself. What Apex itself has to do, by
+[CI](https://github.com/shivajreddy/apex/actions/workflows/ci.yml) on GitHub's
+virtual machines:
 
 | | Windows | macOS | Linux |
 |---|---|---|---|

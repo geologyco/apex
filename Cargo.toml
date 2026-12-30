@@ -2,9 +2,9 @@
 # The crate name `apex` was already taken on crates.io. The binary below is
 # still `apex`, so nothing about using it changes.
 name = "apex-launcher"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
-description = "Launch at the speed of thought. A small, native launcher for Windows, macOS and Linux."
+description = "Launch at the speed of thought. The fastest, lightest launcher for Windows, macOS and Linux, with everything built in."
 homepage = "https://shiva.computer/apex"
 repository = "https://github.com/shivajreddy/apex"
 readme = "README.md"
