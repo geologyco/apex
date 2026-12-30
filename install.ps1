@@ -7,7 +7,7 @@
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     $zip = "$env:TEMP\apex.zip"
     $folder = "$env:LOCALAPPDATA\Programs\Apex"
-    Invoke-WebRequest "https://github.com/shivajreddy/apex/releases/latest/download/apex-windows-$arch.zip" -OutFile $zip -UseBasicParsing
+    Invoke-WebRequest "https://github.com/shivrdy/apex/releases/latest/download/apex-windows-$arch.zip" -OutFile $zip -UseBasicParsing
 
     # It runs as administrator, so this cannot end it.
     if (Get-Process apex -ErrorAction SilentlyContinue) {

@@ -10,14 +10,14 @@ main() {
     "Linux aarch64") build=linux-arm64 ;;
     *)
       echo "There is no ready-made Apex for $(uname -sm). With Rust, this builds it:" >&2
-      echo "  cargo install --git https://github.com/shivajreddy/apex" >&2
+      echo "  cargo install --git https://github.com/shivrdy/apex" >&2
       exit 1
       ;;
   esac
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
   curl -fL --progress-bar -o "$dir/apex.tar.gz" \
-    "https://github.com/shivajreddy/apex/releases/latest/download/apex-$build.tar.gz"
+    "https://github.com/shivrdy/apex/releases/latest/download/apex-$build.tar.gz"
 
   if [ "$build" = macos ]; then
     tar -xzf "$dir/apex.tar.gz" -C /Applications
@@ -32,7 +32,7 @@ main() {
       echo 'Apex is updated. Pick "Apex: Restart" in it to use the new version.'
     else
       echo "Apex is installed. Bind a key to ~/.local/bin/apex in your compositor:"
-      echo "  https://github.com/shivajreddy/apex/blob/main/docs/GUIDE.md#linux"
+      echo "  https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md#linux"
     fi
   fi
 }
