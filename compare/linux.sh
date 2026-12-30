@@ -13,8 +13,8 @@ sudo apt-get install -y -qq --no-install-recommends sway swaybg grim wtype librs
 
 if [ -z "${APEX:-}" ]; then
   APEX=$out/apex
-  curl -fsSL https://github.com/shivrdy/apex/releases/latest/download/apex-linux-x64.tar.gz | tar -xzC "$out" apex
-  version=$(gh release view -R shivrdy/apex --json tagName --jq .tagName)
+  curl -fsSL https://github.com/geologyco/apex/releases/latest/download/apex-linux-x64.tar.gz | tar -xzC "$out" apex
+  version=$(gh release view -R geologyco/apex --json tagName --jq .tagName)
 else
   version=$(git describe --tags --always)
 fi

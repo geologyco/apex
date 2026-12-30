@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/shivrdy/apex/main/assets/icon.webp" width="104" alt="">
+  <img src="https://raw.githubusercontent.com/geologyco/apex/main/assets/icon.webp" width="104" alt="">
 </p>
 
 <h1 align="center">Apex</h1>
@@ -12,14 +12,14 @@
 <p align="center">
   <a href="https://shiva.computer/apex">Website</a> ·
   <a href="#install">Install</a> ·
-  <a href="https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md">Guide</a> ·
-  <a href="https://github.com/shivrdy/apex/blob/main/CHANGELOG.md">What is new</a>
+  <a href="https://github.com/geologyco/apex/blob/main/docs/GUIDE.md">Guide</a> ·
+  <a href="https://github.com/geologyco/apex/blob/main/CHANGELOG.md">What is new</a>
 </p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/shivrdy/apex/main/assets/apex-light.webp">
-    <img src="https://raw.githubusercontent.com/shivrdy/apex/main/assets/apex-dark.webp" width="720" alt="The Apex window: a search bar above a list of pinned apps, suggestions and commands.">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/geologyco/apex/main/assets/apex-light.webp">
+    <img src="https://raw.githubusercontent.com/geologyco/apex/main/assets/apex-dark.webp" width="720" alt="The Apex window: a search bar above a list of pinned apps, suggestions and commands.">
   </picture>
 </p>
 
@@ -51,7 +51,7 @@
 
 `Ctrl+K` (`Cmd+K` on a Mac) shows what else can be done with a row: set an alias,
 pin it to the top, hide it, copy its path. The
-[guide](https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md) has it all.
+[guide](https://github.com/geologyco/apex/blob/main/docs/GUIDE.md) has it all.
 
 ## Install
 
@@ -84,14 +84,14 @@ curl -fsSL https://shiva.computer/apex/install.sh | sh
 ```
 
 Then bind a key to `~/.local/bin/apex` in your compositor: the guide has the
-lines for [Hyprland and Sway](https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md#linux).
+lines for [Hyprland and Sway](https://github.com/geologyco/apex/blob/main/docs/GUIDE.md#linux).
 It needs `wlr-layer-shell`, which KDE Plasma, niri, labwc and others have too, and
 GNOME does not.
 
 ### With cargo
 
 ```sh
-cargo install --git https://github.com/shivrdy/apex
+cargo install --git https://github.com/geologyco/apex
 ```
 
 On Linux this takes a C compiler and the headers of xkbcommon.
@@ -101,12 +101,12 @@ On Linux this takes a C compiler and the headers of xkbcommon.
 Run the same line again. On Windows it asks you to quit Apex, with `Apex: Quit`,
 and then goes on by itself; on Linux pick `Apex: Restart` afterwards.
 
-The line runs [`install.ps1`](https://github.com/shivrdy/apex/blob/main/install.ps1)
-or [`install.sh`](https://github.com/shivrdy/apex/blob/main/install.sh), which
-fetch the [latest release](https://github.com/shivrdy/apex/releases/latest)
-for your machine. Every file of it is built by GitHub from the tagged source, as
-`gh attestation verify <file> -R shivrdy/apex` confirms. Up to 0.7.1 that is
-`shivajreddy/apex`, as the account was called.
+The line runs [`install.ps1`](https://github.com/geologyco/apex/blob/main/install.ps1)
+or [`install.sh`](https://github.com/geologyco/apex/blob/main/install.sh), which
+fetch the [latest release](https://github.com/geologyco/apex/releases/latest)
+for your machine. Every file of it is built by GitHub from the tagged source. Of
+all versions after 0.7.1 `gh attestation verify <file> -R geologyco/apex` confirms
+that.
 
 ## Extend it
 
@@ -116,12 +116,12 @@ of a project, and opens the one you pick:
 ```sh
 #!/usr/bin/env bash
 # apex: list
-gh pr list -R shivrdy/apex --json title,number,url \
+gh pr list -R geologyco/apex --json title,number,url \
   --jq '.[] | "\(.title)\t#\(.number)\t\(.url)"'
 ```
 
 Save it in a script folder as `pull requests.sh`, and type `pull`. The guide says
-[how it works](https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md#extensions).
+[how it works](https://github.com/geologyco/apex/blob/main/docs/GUIDE.md#extensions).
 
 ## Fast and light
 
@@ -140,9 +140,9 @@ from outside by the same code:
 |  | Memory while hidden | **5.9 MB** | 46 MB |  |
 |  | On disk | **1.5 MB** | 20 MB |  |
 
-[How that was measured](https://github.com/shivrdy/apex/tree/main/compare), and
+[How that was measured](https://github.com/geologyco/apex/tree/main/compare), and
 how to do it yourself. What Apex itself has to do, by
-[CI](https://github.com/shivrdy/apex/actions/workflows/ci.yml) on GitHub's
+[CI](https://github.com/geologyco/apex/actions/workflows/ci.yml) on GitHub's
 virtual machines:
 
 | | Windows | macOS | Linux |
@@ -153,9 +153,9 @@ virtual machines:
 | Work for a summon | 4 ms | 2 ms | 0.6 ms |
 
 How that is done is in
-[the architecture](https://github.com/shivrdy/apex/blob/main/docs/ARCHITECTURE.md),
+[the architecture](https://github.com/geologyco/apex/blob/main/docs/ARCHITECTURE.md),
 and what comes next in
-[the roadmap](https://github.com/shivrdy/apex/blob/main/ROADMAP.md).
+[the roadmap](https://github.com/geologyco/apex/blob/main/ROADMAP.md).
 
 ## Build it
 
@@ -184,4 +184,4 @@ A version written in [Blood](https://github.com/anomalyco/blood) is kept on the
 
 ## License
 
-[MIT](https://github.com/shivrdy/apex/blob/main/LICENSE)
+[MIT](https://github.com/geologyco/apex/blob/main/LICENSE)

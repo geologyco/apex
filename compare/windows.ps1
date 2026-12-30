@@ -115,7 +115,7 @@ function Megabytes($path) { (Get-ChildItem $path -Recurse -File | Measure-Object
 New-Item -ItemType Directory -Force "$env:APPDATA\apex", "$env:USERPROFILE\.config\switchblade" | Out-Null
 $apex = $env:APEX
 if (-not $apex) {
-    Invoke-WebRequest https://github.com/shivrdy/apex/releases/latest/download/apex-windows-x64.zip -OutFile "$out\apex.zip"
+    Invoke-WebRequest https://github.com/geologyco/apex/releases/latest/download/apex-windows-x64.zip -OutFile "$out\apex.zip"
     Expand-Archive "$out\apex.zip" "$out\apex" -Force
     $apex = (Get-ChildItem "$out\apex" -Recurse -Filter apex.exe).FullName
 }
@@ -155,7 +155,7 @@ Family Raycast | Stop-Process -Force; Start-Sleep 3
 
 $launchers = @(
     @{ Name = 'Apex'; Process = 'apex'; Keys = 0x11, 0x1B; Start = { Start-Process $apex }; Disk = (Get-Item $apex).Length / 1e6
-       Version = if ($env:APEX) { git describe --tags --always } else { (gh release view -R shivrdy/apex --json tagName | ConvertFrom-Json).tagName } }
+       Version = if ($env:APEX) { git describe --tags --always } else { (gh release view -R geologyco/apex --json tagName | ConvertFrom-Json).tagName } }
     @{ Name = 'Switchblade'; Process = 'switchblade'; Keys = 0x12, 0x20; Start = { Start-Process $switchblade '--background' }; Disk = Megabytes "$out\switchblade"
        Version = (gh release view -R anomalyco/switchblade --json tagName | ConvertFrom-Json).tagName }
     @{ Name = 'Raycast'; Process = 'Raycast'; Keys = 0x12, 0x20; Start = { Start-Process $raycast }; Disk = Megabytes $package.InstallLocation; Version = $package.Version }

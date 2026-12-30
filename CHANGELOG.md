@@ -26,7 +26,7 @@ What is new in each version.
 ### Good to know
 
 - You can [try Apex in your browser](https://shiva.computer/apex) now: the page runs Apex itself.
-- [How it compares](https://github.com/shivrdy/apex/tree/main/compare) to Raycast and Switchblade is measured, with the code to do it yourself.
+- [How it compares](https://github.com/geologyco/apex/tree/main/compare) to Raycast and Switchblade is measured, with the code to do it yourself.
 - To build it on Linux you no longer need the headers of cairo and pango.
 
 ## v0.7.0: macOS and Linux, a calculator, window switcher, clipboard history and extensions
@@ -59,15 +59,15 @@ Apex now runs on macOS 11 and later, and Linux is in a release for the first tim
 ### Good to know
 
 - Apex now uses the network, for one thing: the icon of a website that a quicklink leads to. It asks that website once, and nobody else. `website_icons = false` turns it off.
-- The [guide](https://github.com/shivrdy/apex/blob/main/docs/GUIDE.md) has every feature and setting.
+- The [guide](https://github.com/geologyco/apex/blob/main/docs/GUIDE.md) has every feature and setting.
 
 ## Earlier versions
 
 | Version | |
 |---|---|
-| [v0.6.6](https://github.com/shivrdy/apex/releases/tag/v0.6.6) | Run scripts, script folders |
-| [v0.6.5](https://github.com/shivrdy/apex/releases/tag/v0.6.5) | Start at login on battery |
-| [v0.6.4](https://github.com/shivrdy/apex/releases/tag/v0.6.4) | Quicklink arguments in the search bar, Raycast's placeholders |
+| [v0.6.6](https://github.com/geologyco/apex/releases/tag/v0.6.6) | Run scripts, script folders |
+| [v0.6.5](https://github.com/geologyco/apex/releases/tag/v0.6.5) | Start at login on battery |
+| [v0.6.4](https://github.com/geologyco/apex/releases/tag/v0.6.4) | Quicklink arguments in the search bar, Raycast's placeholders |
 | v0.6.3 | Run as Administrator action for apps |
 | v0.6.2 | Close the Start menu when summoned over it |
 | v0.6.1 | Quicklink aliases, Esc steps back to the actions panel |
