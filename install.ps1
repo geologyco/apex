@@ -1,5 +1,5 @@
 # Installs Apex on Windows, or updates it:
-#   irm https://shiva.computer/apex/install.ps1 | iex
+#   irm https://geolo.gy/apex/install.ps1 | iex
 & {
     $ErrorActionPreference = 'Stop'
     # In Windows PowerShell the progress bar takes longer than the download.

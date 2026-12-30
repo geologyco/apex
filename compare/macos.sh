@@ -13,7 +13,7 @@ brew install --quiet --cask raycast
 gh release download -R anomalyco/switchblade -p '*-macos-arm64.zip' -O "$out/switchblade.zip" --clobber
 ditto -xk "$out/switchblade.zip" /Applications
 if [ -z "${APEX:-}" ]; then
-  curl -fsSL https://shiva.computer/apex/install.sh | sh
+  curl -fsSL https://geolo.gy/apex/install.sh | sh
   pkill -x apex || true
 else
   cp -R "$APEX" /Applications/Apex.app

@@ -1,6 +1,6 @@
 # Apex, Switchblade and Raycast, measured
 
-What the [website](https://shiva.computer/apex#compare) says of the three comes
+What the [website](https://geolo.gy/apex#compare) says of the three comes
 from here. Each is installed the way its users get it, started hidden as it is
 at login, and then measured from outside, by the same code for all:
 

@@ -115,7 +115,7 @@ For drawing it has to be able to hand out the pixels of a frame in the tests
 (`without_window`, `drawn`); [`scene/tests.rs`](../src/scene/tests.rs) then
 checks it against the others.
 
-`web/` is Apex for [its website](https://shiva.computer/apex), where visitors
+`web/` is Apex for [its website](https://geolo.gy/apex), where visitors
 try it. The system it runs on is [`page.js`](../src/platform/web/page.js):
 files in memory, a clock, and a canvas for a window. The apps and windows it
 finds are samples, and what a page cannot do, like starting an app, it says

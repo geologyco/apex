@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs Apex on macOS or Linux, or updates it:
-#   curl -fsSL https://shiva.computer/apex/install.sh | sh
+#   curl -fsSL https://geolo.gy/apex/install.sh | sh
 set -eu
 
 main() {

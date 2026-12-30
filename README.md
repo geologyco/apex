@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://shiva.computer/apex">Website</a> ·
+  <a href="https://geolo.gy/apex">Website</a> ·
   <a href="#install">Install</a> ·
   <a href="https://github.com/geologyco/apex/blob/main/docs/GUIDE.md">Guide</a> ·
   <a href="https://github.com/geologyco/apex/blob/main/CHANGELOG.md">What is new</a>
@@ -60,7 +60,7 @@ pin it to the top, hide it, copy its path. The
 In PowerShell:
 
 ```powershell
-irm https://shiva.computer/apex/install.ps1 | iex
+irm https://geolo.gy/apex/install.ps1 | iex
 ```
 
 Then press `Ctrl+Esc`. Apex asks for administrator rights once, so that its
@@ -70,7 +70,7 @@ with it runs as you.
 ### macOS 11 and later
 
 ```sh
-curl -fsSL https://shiva.computer/apex/install.sh | sh
+curl -fsSL https://geolo.gy/apex/install.sh | sh
 ```
 
 Then press `Option+Space`. Apex is not signed by an Apple developer account, so
@@ -80,7 +80,7 @@ does not.
 ### Linux, on Wayland
 
 ```sh
-curl -fsSL https://shiva.computer/apex/install.sh | sh
+curl -fsSL https://geolo.gy/apex/install.sh | sh
 ```
 
 Then bind a key to `~/.local/bin/apex` in your compositor: the guide has the

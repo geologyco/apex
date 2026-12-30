@@ -25,7 +25,7 @@ What is new in each version.
 
 ### Good to know
 
-- You can [try Apex in your browser](https://shiva.computer/apex) now: the page runs Apex itself.
+- You can [try Apex in your browser](https://geolo.gy/apex) now: the page runs Apex itself.
 - [How it compares](https://github.com/geologyco/apex/tree/main/compare) to Raycast and Switchblade is measured, with the code to do it yourself.
 - To build it on Linux you no longer need the headers of cairo and pango.
 
