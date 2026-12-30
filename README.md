@@ -23,7 +23,7 @@
   </picture>
 </p>
 
-- **The fastest.** Its window is there 3 ms after the hotkey on Windows, sooner than
+- **The fastest.** Its window is there 2 ms after the hotkey on Windows, sooner than
   Raycast's or Switchblade's on every system: [measured](#fast-and-light), with
   the code to check it. A typed letter takes it microseconds, and CI fails when
   anything gets slower.
@@ -130,14 +130,14 @@ from outside by the same code:
 
 | | | Apex | Switchblade | Raycast |
 |---|---|---|---|---|
-| **Windows** | Hotkey to window | **3.4 ms** | 8.8 ms | 6.5 ms |
-|  | Memory while hidden | **9.5 MB** | 172 MB | 396 MB |
+| **Windows** | Hotkey to window | **2.2 ms** | 12 ms | 4.2 ms |
+|  | Memory while hidden | **9.7 MB** | 171 MB | 403 MB |
 |  | On disk | **1.1 MB** | 15 MB | 589 MB |
-| **macOS** | Hotkey to window | **23 ms** | 34 ms | 54 ms |
-|  | Memory while hidden | **20 MB** | 54 MB | 220 MB |
-|  | On disk | **1.4 MB** | 15 MB | 296 MB |
-| **Linux** | Key to window | **11 ms** | 28 ms | no version |
-|  | Memory while hidden | **5.9 MB** | 48 MB |  |
+| **macOS** | Hotkey to window | **21 ms** | 31 ms | 47 ms |
+|  | Memory while hidden | **19 MB** | 55 MB | 254 MB |
+|  | On disk | **2.4 MB** | 15 MB | 296 MB |
+| **Linux** | Key to window | **10 ms** | 30 ms | no version |
+|  | Memory while hidden | **5.9 MB** | 46 MB |  |
 |  | On disk | **1.5 MB** | 20 MB |  |
 
 [How that was measured](https://github.com/shivrdy/apex/tree/main/compare), and

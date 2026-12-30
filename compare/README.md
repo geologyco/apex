@@ -18,28 +18,28 @@ at login, and then measured from outside, by the same code for all:
 
 ## Results
 
-**Windows** Server 2025 on GitHub’s `windows-2025`, with a screen of 1920 by 1080 and no graphics card:
+**Windows** Server 2025 on GitHub’s `windows-2025`, with a screen of 1920 by 1080 and no graphics card. It ran twice there, so these are of 120 opens:
 
 | | Version | Hotkey to window | 19 of 20 within | Memory while hidden | Processes | Processor at rest | On disk |
 |---|---|---|---|---|---|---|---|
-| Apex | 0.7.1, before its release | 3.4 ms | 5.3 ms | 9.5 MB | 1 | 0.000 % | 1.1 MB |
-| Switchblade | v0.1.15 | 8.8 ms | 74.5 ms | 171.8 MB | 1 | 0.000 % | 14.9 MB |
-| Raycast | 2.18.1.0 | 6.5 ms | 42.5 ms | 395.5 MB | 10 | 0.720 % | 588.9 MB |
+| Apex | 0.7.1 | 2.2 ms | 4.3 ms | 9.7 MB | 1 | 0.000 % | 1.1 MB |
+| Switchblade | 0.1.16 | 12.2 ms | 42.1 ms | 170.9 MB | 1 | 0.013 % | 15.0 MB |
+| Raycast | 2.18.1.0 | 4.2 ms | 6.1 ms | 403.5 MB | 10 | 0.482 % | 588.9 MB |
 
 **macOS** 26 on GitHub’s `macos-26`, a virtual Mac with an M1:
 
 | | Version | Hotkey to window | 19 of 20 within | Memory while hidden | Processes | Processor at rest | On disk |
 |---|---|---|---|---|---|---|---|
-| Apex | 0.7.1, before its release | 23.1 ms | 32.4 ms | 19.5 MB | 1 | 0.004 % | 1.4 MB |
-| Switchblade | 0.1.15 | 34.1 ms | 307.7 ms | 54.1 MB | 2 | 0.063 % | 14.6 MB |
-| Raycast | 2.18.1.0 | 53.5 ms | 93.5 ms | 219.9 MB | 6 | 3.725 % | 295.5 MB |
+| Apex | 0.7.1 | 21.0 ms | 33.0 ms | 19.2 MB | 1 | 0.001 % | 2.4 MB |
+| Switchblade | 0.1.16 | 30.6 ms | 63.7 ms | 54.6 MB | 2 | 0.060 % | 14.7 MB |
+| Raycast | 2.18.1.0 | 47.3 ms | 83.0 ms | 253.6 MB | 6 | 5.114 % | 295.5 MB |
 
 **Linux** on a laptop with Intel graphics, in Sway without a screen:
 
 | | Version | Command to pixels | 19 of 20 within | Memory while hidden | Processor at rest | On disk |
 |---|---|---|---|---|---|---|
-| Apex | 0.7.1, before its release | 10.6 ms | 15.4 ms | 5.9 MB | 0.000 % | 1.5 MB |
-| Switchblade | v0.1.15 | 27.8 ms | 59.9 ms | 47.9 MB | 0.009 % | 20.1 MB |
+| Apex | 0.7.1 | 10.0 ms | 16.3 ms | 5.9 MB | 0.000 % | 1.5 MB |
+| Switchblade | 0.1.16 | 30.2 ms | 94.9 ms | 45.8 MB | 0.007 % | 20.2 MB |
 
 ## What to know about them
 
@@ -50,9 +50,13 @@ at login, and then measured from outside, by the same code for all:
 - The fastest here means of these three. Nobody else was measured.
 - GitHub's machines for Windows and Linux have no graphics card. Switchblade draws
   with one, and takes far more memory where the processor has to stand in for it:
-  173 MB on GitHub's Linux against 48 MB on the laptop. So the numbers for
+  173 MB on GitHub's Linux against 46 MB on the laptop. So the numbers for
   Linux are the laptop's, and on a Windows PC with a graphics card Switchblade will
   take less than it says here.
+- On Windows Apex and Raycast both open evenly. Of the first run's opens 19 of 20
+  took Apex 5.5 ms at most and Raycast 5.0, of the second's 3.8 and 6.4. Switchblade
+  took either about 3 ms or about 35, so its median there says little: it was 5.2 ms
+  in the first run and 34.2 in the second.
 - A Mac shows a new window with the next picture of its screen, 60 times a second
   on this one. Much of its times is waiting for that, for all three.
 - All of them were new on these machines. One that has been on yours for a while may
