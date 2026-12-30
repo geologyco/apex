@@ -183,6 +183,7 @@ foreach ($round in 1..$Rounds) {
 $table = @('| | Version | Hotkey to window | 19 of 20 within | Memory while hidden | Processes | Processor at rest | On disk |', '|---|---|---|---|---|---|---|---|')
 foreach ($l in $launchers) {
     $times = @($l.Times | Where-Object { $_ -ge 0 } | Sort-Object)
+    if (-not $times) { throw "$($l.Name) did not open" }
     $table += '| {0} | {1} | {2:N1} ms | {3:N1} ms | {4:N1} MB | {5} | {6:N3} % | {7:N1} MB |' -f $l.Name, $l.Version,
         $times[[Math]::Floor($times.Count / 2)], $times[[Math]::Floor($times.Count * 19 / 20)], $l.Memory, $l.Processes, $l.Rest, $l.Disk
     "$($l.Name): $($times.Count) of $($l.Times.Count) opens: $(($times | ForEach-Object { '{0:N1}' -f $_ }) -join ' ')"

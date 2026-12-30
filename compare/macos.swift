@@ -136,11 +136,9 @@ final class Launcher {
     var disk: Double { Double(run("/usr/bin/du", "-sk", home).split(separator: "\t")[0])! * 1024 / 1e6 }
 }
 
-/// Go through Raycast's welcome, by the buttons that set nothing up.
+/// Go through Raycast's welcome, by the buttons that set nothing up, until its
+/// hotkey opens it. Before that it opens Spotlight.
 func welcome(_ raycast: Launcher) {
-    _ = run("/usr/bin/open", raycast.home)
-    sleep(25)
-    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.raycast.macos").first else { return }
     func get(_ what: String, of element: AXUIElement) -> AnyObject? {
         var value: AnyObject?
         AXUIElementCopyAttributeValue(element, what as CFString, &value)
@@ -152,18 +150,25 @@ func welcome(_ raycast: Launcher) {
         }
         return (get(kAXChildrenAttribute, of: element) as? [AXUIElement])?.lazy.compactMap { button(name, in: $0) }.first
     }
-    for name in ["Get Started", "Continue", "Maybe Later", "Go to launch", "Open Raycast"] {
-        // Its pages can be read from the second look on.
-        for _ in 0..<5 {
-            if let next = button(name, in: AXUIElementCreateApplication(app.processIdentifier)) {
-                AXUIElementPerformAction(next, kAXPressAction as CFString)
-                break
+    for _ in 1...3 {
+        _ = run("/usr/bin/open", raycast.home)
+        sleep(20)
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.raycast.macos").first else { continue }
+        for name in ["Get Started", "Continue", "Maybe Later", "Go to launch", "Open Raycast"] {
+            // A page comes when it is ready.
+            _ = wait(60) {
+                usleep(500_000)
+                guard let next = button(name, in: AXUIElementCreateApplication(app.processIdentifier)) else { return false }
+                return AXUIElementPerformAction(next, kAXPressAction as CFString) == .success
             }
-            sleep(2)
+            sleep(3)
         }
-        sleep(3)
+        raycast.stop()
+        raycast.start()
+        let opens = raycast.open(typing: false) != nil
+        raycast.stop()
+        if opens { return }
     }
-    raycast.stop()
 }
 
 let launchers = [Launcher("Apex", .maskAlternate), Launcher("Switchblade", .maskAlternate), Launcher("Raycast", .maskCommand)]
@@ -187,7 +192,8 @@ print("| | Version | Hotkey to window | 19 of 20 within | Memory while hidden | 
 print("|---|---|---|---|---|---|---|---|")
 for l in launchers {
     let times = l.times.compactMap { $0 }.sorted()
-    let (middle, most) = times.isEmpty ? (.nan, .nan) : (times[times.count / 2], times[times.count * 19 / 20])
+    guard !times.isEmpty else { print("\(l.name) did not open"); exit(1) }
+    let (middle, most) = (times[times.count / 2], times[times.count * 19 / 20])
     print(String(format: "| \(l.name) | \(l.version) | %.1f ms | %.1f ms | %.1f MB | \(l.processes) | %.3f %% | %.1f MB |", middle, most, l.memory, l.rest, l.disk))
 }
 for l in launchers {

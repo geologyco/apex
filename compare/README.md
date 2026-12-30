@@ -9,11 +9,11 @@ at login, and then measured from outside, by the same code for all:
   it is from that command to the window in a picture of the screen. Each is
   opened 60 times, in three rounds, every fifth time with a search. The number is
   the median.
-- **Memory while hidden**: 30 seconds after its last use, of all its processes
-  and of those that the system runs only for it. Of what they have to themselves:
-  what Activity Monitor says on macOS, and private memory elsewhere.
-- **Processor at rest**: how much of one processor it uses in the three minutes
-  after that.
+- **Processor at rest**: how much of one processor it uses in three minutes, from
+  30 seconds after its last use on.
+- **Memory while hidden**: right after those, of all its processes and of those
+  that the system runs only for it. Of what they have to themselves: what Activity
+  Monitor says on macOS, and private memory elsewhere.
 - **On disk**: what is installed.
 
 ## Results
