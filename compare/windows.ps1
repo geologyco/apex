@@ -90,15 +90,20 @@ function Shot($name) {
     $image.Save("$out\$name.png")
 }
 
-# A program, and every process it started.
+# A program, and every process it started. One that is older than its parent is
+# not its child: Windows gives the number of a process that has ended to another.
 function Family($name) {
     $all = Get-CimInstance Win32_Process
-    $ids = @($all | Where-Object Name -like "$name*" | ForEach-Object ProcessId)
+    $born = @{}
+    foreach ($p in $all) { if ($p.Name -like "$name*") { $born[$p.ProcessId] = $p.CreationDate } }
     do {
-        $n = $ids.Count
-        $ids = @($all | Where-Object { $_.ProcessId -in $ids -or $_.ParentProcessId -in $ids } | ForEach-Object ProcessId)
-    } while ($ids.Count -ne $n)
-    Get-Process -Id $ids -ErrorAction SilentlyContinue
+        $n = $born.Count
+        foreach ($p in $all) {
+            $parent = $born[$p.ParentProcessId]
+            if ($parent -and $p.CreationDate -ge $parent) { $born[$p.ProcessId] = $p.CreationDate }
+        }
+    } while ($born.Count -ne $n)
+    Get-Process -Id @($born.Keys) -ErrorAction SilentlyContinue
 }
 function Busy($name) { (Family $name | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
 function Megabytes($path) { (Get-ChildItem $path -Recurse -File | Measure-Object Length -Sum).Sum / 1e6 }
