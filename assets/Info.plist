@@ -24,6 +24,10 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- No codes from Messages over the search bar, nor the three helpers that
+	     macOS runs to find and show them, which take more memory than Apex. -->
+	<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Apex restarts and shuts down this Mac, logs you out and empties the Trash when you tell it to.</string>
 </dict>
