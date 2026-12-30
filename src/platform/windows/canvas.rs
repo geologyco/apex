@@ -198,6 +198,11 @@ impl Canvas {
         self.target = None;
     }
 
+    /// Whether there is a frame to [`blit`](Self::blit).
+    pub fn is_drawn(&self) -> bool {
+        self.target.is_some()
+    }
+
     /// Make sure a target of the right size exists.
     ///
     /// The DIB is the window's size in physical pixels, so any change of

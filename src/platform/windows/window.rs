@@ -625,14 +625,63 @@ unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
     }
 }
 
+/// Take in what a frame depends on outside Apex: the theme, and the scale of
+/// the monitor it is for. True when either has changed.
+fn look_around(app: &mut App, scale: f32) -> bool {
+    let before = (app.dpi, app.look.dark);
+    app.dpi = 96.0 * scale;
+    app.look.dark = app.forced_dark.unwrap_or_else(|| !system_light_theme());
+    before != (app.dpi, app.look.dark)
+}
+
+/// Draw what the next summon will show, as that takes longer than the rest of
+/// a summon, and now nobody waits for it. The pixels are 1.2 MB, more on a
+/// display that is scaled.
+unsafe fn draw_ahead(hwnd: HWND) {
+    let (scale, _) = unsafe { cursor_monitor_metrics() };
+    // An animation begins with a fainter frame.
+    if let Some(app) = unsafe { app_mut(hwnd) }
+        && !app.animate
+    {
+        look_around(app, scale);
+        app.caret_visible = true;
+        draw(app, scene::Band::ALL);
+    }
+}
+
+/// Draw what of the current state is in `band` into the canvas's DIB. Returns
+/// what was drawn: all of it, when there was nothing of the last frame.
+fn draw(app: &mut App, band: scene::Band) -> Option<(scene::Placement, scene::Band)> {
+    let band = match app.renderer {
+        Some(_) => band,
+        None => scene::Band::ALL,
+    };
+    app.ensure_renderer()?;
+    let scale = app.dpi / 96.0;
+    let place = scene::Placement {
+        width: (scene::WINDOW_WIDTH * scale) as u32,
+        height: (app.content_height() * scale) as u32,
+        dpi: app.dpi,
+        // Fade only: the window is painted in place, so a scale would mean
+        // moving the window every frame.
+        opacity: app.opacity(),
+    };
+    // The frame borrows the whole App, so the renderer leaves it while it
+    // draws.
+    let mut renderer = app.renderer.take()?;
+    renderer.draw(&app.frame(), &place, band);
+    app.renderer = Some(renderer);
+    Some((place, band))
+}
+
 /// Draw the current state and put it on screen.
 ///
-/// Draws the frame into the canvas's DIB, first resizing the window to the
-/// frame if the content height changed, then pumps a synchronous `WM_PAINT`
-/// that copies the DIB in (`Canvas::blit`). That `UpdateWindow` is issued
-/// only after this function's `App` borrow is over, because `WM_PAINT`
-/// fetches the `App` again. Called directly wherever the old design
-/// invalidated; each call is well under a millisecond.
+/// Draws the frame into the canvas's DIB, resizes the window to the frame if
+/// the content height changed, then pumps a synchronous `WM_PAINT` that
+/// copies the DIB in (`Canvas::blit`). That `UpdateWindow` is issued only
+/// after this function's `App` borrow is over, because `WM_PAINT` fetches the
+/// `App` again. Called directly wherever the old design invalidated; each
+/// call is well under a millisecond.
 unsafe fn repaint(hwnd: HWND) {
     unsafe { repaint_band(hwnd, scene::Band::ALL) }
 }
@@ -644,60 +693,37 @@ unsafe fn repaint_band(hwnd: HWND, band: scene::Band) {
             return;
         }
         let Some(app) = app_mut(hwnd) else { return };
-        // A new one has nothing of the last frame.
-        let band = match app.renderer {
-            Some(_) => band,
-            None => scene::Band::ALL,
-        };
-        if app.ensure_renderer().is_none() {
+        let Some((place, band)) = draw(app, band) else {
             return;
-        }
-
-        // Fade only: the window is painted in place, so a scale would mean
-        // moving the window every frame.
-        let opacity = app.opacity();
+        };
         if app.summon.is_none() {
             let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
         }
 
-        let scale_px = app.dpi / 96.0;
-        let width = (scene::WINDOW_WIDTH * scale_px) as u32;
-        let height = (app.content_height() * scale_px) as u32;
-        // The frame is painted in place, so the window must already be the
-        // frame's size: a form can make the content taller than the list.
+        // The frame is painted in place, so the window must be the frame's
+        // size by then: a form can make the content taller than the list.
+        let (width, height) = (place.width as i32, place.height as i32);
         let mut rc = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rc);
-        if rc.right - rc.left != width as i32 || rc.bottom - rc.top != height as i32 {
+        if rc.right - rc.left != width || rc.bottom - rc.top != height {
             let _ = SetWindowPos(
                 hwnd,
                 None,
                 0,
                 0,
-                width as i32,
-                height as i32,
+                width,
+                height,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        let place = scene::Placement {
-            width,
-            height,
-            dpi: app.dpi,
-            opacity,
-        };
-        // The frame borrows the whole App, so the renderer leaves it while
-        // it draws, and goes back before the paint that blits from it.
-        let Some(mut renderer) = app.renderer.take() else {
-            return;
-        };
-        renderer.draw(&app.frame(), &place, band);
-        app.renderer = Some(renderer);
         // Pump the paint now that the App borrow above is done: WM_PAINT
         // fetches the App again to copy the frame in (see `Canvas::blit`).
+        let scale = place.dpi / 96.0;
         let changed = RECT {
             left: 0,
-            top: (band.top * scale_px).floor() as i32,
-            right: width as i32,
-            bottom: (band.bottom * scale_px).ceil().min(height as f32) as i32,
+            top: (band.top * scale).floor() as i32,
+            right: width,
+            bottom: (band.bottom * scale).ceil().min(height as f32) as i32,
         };
         let _ = InvalidateRect(Some(hwnd), Some(&changed), false);
         let _ = UpdateWindow(hwnd);
@@ -757,12 +783,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 dismiss(hwnd);
                 LRESULT(0)
             }
-            // While hidden there is nothing to do: showing reads it all.
-            WM_APP_LIST if VISIBLE.load(Relaxed) => {
+            WM_APP_LIST => {
                 if let Some(app) = app_mut(hwnd) {
                     app.list_changed();
                 }
-                repaint(hwnd);
+                if VISIBLE.load(Relaxed) {
+                    repaint(hwnd);
+                } else {
+                    draw_ahead(hwnd);
+                }
                 LRESULT(0)
             }
             WM_CLIPBOARDUPDATE => {
@@ -1334,26 +1363,25 @@ unsafe fn show(hwnd: HWND) {
         let (scale, work) = cursor_monitor_metrics();
 
         // Rebuild the most-used list before measuring: the app index may have
-        // finished loading, and the last launch may have reordered it.
-        let content_h = match app_mut(hwnd) {
+        // finished loading, and the last launch may have reordered it. When
+        // all is as it was, the frame that was drawn ahead is the right one.
+        let (content_h, drawn) = match app_mut(hwnd) {
             Some(a) => {
-                a.dpi = 96.0 * scale;
+                let mut drawn = a.renderer.as_ref().is_some_and(|r| r.canvas.is_drawn());
+                drawn &= !look_around(a, scale);
+                drawn &= !a.refresh_on_show();
                 a.caret_visible = true;
-                a.look.dark = a.forced_dark.unwrap_or_else(|| !system_light_theme());
                 a.summon = a.animate.then(std::time::Instant::now);
-                a.refresh_on_show();
-                a.content_height()
+                (a.content_height(), drawn)
             }
-            None => scene::INPUT_H,
+            None => (scene::INPUT_H, false),
         };
         let w = (scene::WINDOW_WIDTH * scale) as i32;
         let h = (content_h * scale) as i32;
         let x = work.left + (work.right - work.left - w) / 2;
         let y = work.top + (work.bottom - work.top) / 5;
 
-        crate::dlog!("show: x={x} y={y} w={w} h={h} scale={scale}");
-        // Place while still hidden.
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        crate::dlog!("show: x={x} y={y} w={w} h={h} scale={scale} drawn={drawn}");
         // The backdrop's material follows the theme, which may have changed.
         if let Some(dark) = app_mut(hwnd).map(|a| a.look.dark) {
             set_dark_mode(hwnd, dark);
@@ -1364,16 +1392,13 @@ unsafe fn show(hwnd: HWND) {
         // complete, backdrop included.
         cloak(hwnd, true);
         VISIBLE.store(true, Relaxed);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        repaint(hwnd);
+        let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
+        if drawn {
+            let _ = UpdateWindow(hwnd);
+        } else {
+            repaint(hwnd);
+        }
         nc_activate(hwnd);
         cloak(hwnd, false);
         force_foreground(hwnd);
@@ -1534,5 +1559,6 @@ unsafe fn hide(hwnd: HWND) {
             app.dismissed();
         }
         BUSY.store(false, Relaxed);
+        draw_ahead(hwnd);
     }
 }

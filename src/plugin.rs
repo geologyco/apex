@@ -37,6 +37,13 @@ enum Pixels {
     Stored(Arc<File>, u64),
 }
 
+/// The very same one, not one that looks alike.
+impl PartialEq for Icon {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
 impl Icon {
     pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
         Self {
@@ -107,6 +114,7 @@ pub enum Stock {
 
 /// A single search result row. One is made for every match on every keystroke,
 /// so its texts are shared with the plugin that has them, not copied.
+#[derive(PartialEq)]
 pub struct ResultItem {
     /// Id of the plugin that produced this item.
     pub plugin: &'static str,

@@ -418,19 +418,23 @@ impl App {
     /// Not done in [`App::new`]: at startup the app index is still loading on
     /// its background thread, so a list built then would be empty and would
     /// stay empty until the first hide.
-    pub fn refresh_on_show(&mut self) {
+    ///
+    /// False when it came out as it was, so what was drawn of it still holds.
+    pub fn refresh_on_show(&mut self) -> bool {
         self.pointer = None;
         for p in &mut self.plugins {
             p.summoned();
         }
-        if self.query.is_empty() {
-            self.refresh_results();
-        }
+        let rows = std::mem::take(&mut self.results);
+        let sections = std::mem::take(&mut self.sections);
+        self.refresh_results();
+        rows != self.results || sections != self.sections
     }
 
     /// The window is gone: the next summon starts afresh, and only what it
     /// would have to wait for stays in memory.
     pub fn dismissed(&mut self) {
+        self.pointer = None;
         self.scrollbar_release();
         self.summon = None;
         self.clear_query();

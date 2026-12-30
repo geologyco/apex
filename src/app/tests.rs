@@ -732,6 +732,25 @@ fn when_the_list_changes_the_selected_row_stays_selected() {
     assert_eq!(selected(&a), "b");
 }
 
+#[test]
+fn a_summon_tells_whether_the_list_is_still_what_it_was() {
+    let rows = std::rc::Rc::new(std::cell::RefCell::new(vec!["b", "c"]));
+    let mut a = with(Live(rows.clone()));
+    a.dismissed();
+    assert!(!a.refresh_on_show());
+    a.edit(Edit::Char('b' as u16));
+    a.dismissed();
+    assert!(!a.refresh_on_show());
+    rows.borrow_mut().pop();
+    assert!(a.refresh_on_show());
+    // The same rows in the same order, but the first under another heading.
+    let mut a = with(Viewy::default());
+    a.dismissed();
+    a.pinned.push("viewy/fruit".into());
+    assert!(a.refresh_on_show());
+    assert_eq!(payloads(&a), ["fruit", "wipe", "copy"]);
+}
+
 /// A plugin with a view, a row that asks first, and one that copies.
 #[derive(Default)]
 struct Viewy {
