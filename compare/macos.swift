@@ -132,7 +132,7 @@ final class Launcher {
         (memory, processes, rest) = (after.memory, pids.count, (after.cpu - before.cpu) / 180 * 100)
     }
 
-    var version: String { Bundle(path: home)?.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?" }
+    var version: String { NSDictionary(contentsOfFile: home + "/Contents/Info.plist")?["CFBundleShortVersionString"] as? String ?? "?" }
     var disk: Double { Double(run("/usr/bin/du", "-sk", home).split(separator: "\t")[0])! * 1024 / 1e6 }
 }
 
@@ -173,6 +173,7 @@ func welcome(_ raycast: Launcher) {
 
 let launchers = [Launcher("Apex", .maskAlternate), Launcher("Switchblade", .maskAlternate), Launcher("Raycast", .maskCommand)]
 welcome(launchers[2])
+let versions = launchers.map(\.version)
 for round in 1...rounds {
     for launcher in launchers {
         launcher.start()
@@ -199,4 +200,8 @@ for l in launchers {
 for l in launchers {
     let times = l.times.compactMap { $0 }.sorted()
     print("\n\(l.name), \(times.count) of \(l.times.count) opens: " + times.map { String(format: "%.1f", $0) }.joined(separator: " "))
+}
+for (l, version) in zip(launchers, versions) where l.version != version {
+    print("\n\(l.name) was \(version) at first, so these numbers mix two of its versions")
+    exit(1)
 }

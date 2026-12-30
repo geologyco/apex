@@ -30,9 +30,9 @@ at login, and then measured from outside, by the same code for all:
 
 | | Version | Hotkey to window | 19 of 20 within | Memory while hidden | Processes | Processor at rest | On disk |
 |---|---|---|---|---|---|---|---|
-| Apex | 0.7.1 | 21.0 ms | 33.0 ms | 19.2 MB | 1 | 0.001 % | 2.4 MB |
-| Switchblade | 0.1.16 | 30.6 ms | 63.7 ms | 54.6 MB | 2 | 0.060 % | 14.7 MB |
-| Raycast | 2.18.1.0 | 47.3 ms | 83.0 ms | 253.6 MB | 6 | 5.114 % | 295.5 MB |
+| Apex | 0.7.1 | 24.7 ms | 38.0 ms | 19.5 MB | 1 | 0.001 % | 2.4 MB |
+| Switchblade | 0.1.18 | 35.6 ms | 102.3 ms | 54.5 MB | 2 | 0.055 % | 15.9 MB |
+| Raycast | 2.18.1.0 | 57.4 ms | 97.9 ms | 245.9 MB | 6 | 0.569 % | 295.5 MB |
 
 **Linux** on a laptop with Intel graphics, in Sway without a screen:
 
@@ -56,7 +56,11 @@ at login, and then measured from outside, by the same code for all:
 - On Windows Apex and Raycast both open evenly. Of the first run's opens 19 of 20
   took Apex 5.5 ms at most and Raycast 5.0, of the second's 3.8 and 6.4. Switchblade
   took either about 3 ms or about 35, so its median there says little: it was 5.2 ms
-  in the first run and 34.2 in the second.
+  in the first run, 34.2 in the second, and 4.9 in a later one with its version
+  0.1.18. The order of the three was the same each time.
+- At first this page had Raycast at 5.1 % of a processor on the Mac. That was wrong:
+  its version 2.16.2 takes that much, and updated itself during the run. What stands
+  here now is of 2.18.1 throughout, and the script fails when a version changes.
 - A Mac shows a new window with the next picture of its screen, 60 times a second
   on this one. Much of its times is waiting for that, for all three.
 - All of them were new on these machines. One that has been on yours for a while may

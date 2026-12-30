@@ -9,6 +9,8 @@ out=$PWD/target/compare
 mkdir -p "$out" ~/.config/switchblade
 # Past its welcome, and with the hotkey that Apex has.
 printf '# switchblade-overrides v2\nK\topt+space\nW\t1\n' > ~/.config/switchblade/overrides.tsv
+# Or an older Raycast comes, which updates itself while it is measured.
+brew update --quiet
 brew install --quiet --cask raycast
 gh release download -R anomalyco/switchblade -p '*-macos-arm64.zip' -O "$out/switchblade.zip" --clobber
 ditto -xk "$out/switchblade.zip" /Applications

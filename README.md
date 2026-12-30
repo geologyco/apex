@@ -133,9 +133,9 @@ from outside by the same code:
 | **Windows** | Hotkey to window | **2.2 ms** | 12 ms | 4.2 ms |
 |  | Memory while hidden | **9.7 MB** | 171 MB | 403 MB |
 |  | On disk | **1.1 MB** | 15 MB | 589 MB |
-| **macOS** | Hotkey to window | **21 ms** | 31 ms | 47 ms |
-|  | Memory while hidden | **19 MB** | 55 MB | 254 MB |
-|  | On disk | **2.4 MB** | 15 MB | 296 MB |
+| **macOS** | Hotkey to window | **25 ms** | 36 ms | 57 ms |
+|  | Memory while hidden | **20 MB** | 54 MB | 246 MB |
+|  | On disk | **2.4 MB** | 16 MB | 296 MB |
 | **Linux** | Key to window | **10 ms** | 30 ms | no version |
 |  | Memory while hidden | **5.9 MB** | 46 MB |  |
 |  | On disk | **1.5 MB** | 20 MB |  |
