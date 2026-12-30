@@ -1099,10 +1099,11 @@ impl Dispatch<WlPointer, ()> for Shell {
                 value120,
             } => shell.wheel.1 += value120,
             wl_pointer::Event::Frame => {
-                // Three rows to a notch; without notches, as on a touchpad,
-                // the list follows the finger.
+                // Three rows to a notch. A touchpad has none and says how far
+                // the finger went. Firefox takes that times 4 and Chrome times
+                // 12, so for them people have the compositor slow it down.
                 let down = match std::mem::take(&mut shell.wheel) {
-                    (dips, 0) => dips,
+                    (dips, 0) => dips * 5.0,
                     (_, notches) => notches as f32 / 120.0 * ROW_H * 3.0,
                 };
                 if down != 0.0 && shell.app.scroll_by(-down) {
