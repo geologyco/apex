@@ -12,7 +12,7 @@ license = "MIT"
 keywords = ["launcher", "windows", "macos", "wayland", "productivity"]
 categories = ["gui", "os::windows-apis", "os::macos-apis", "os::linux-apis"]
 # apex.ico is the one asset that a build needs.
-exclude = [".*", "assets/*", "!assets/apex.ico"]
+exclude = [".*", "assets/*", "!assets/apex.ico", "compare/*"]
 
 [[bin]]
 name = "apex"

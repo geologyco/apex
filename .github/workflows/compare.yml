@@ -1,0 +1,35 @@
+name: Compare
+
+# Measures the latest Apex next to other launchers, when told to: see
+# compare/README.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Windows, runner: windows-2025, run: ./compare/windows.ps1 }
+          - { system: macOS, runner: macos-26, run: bash compare/macos.sh }
+          - { system: Linux, runner: ubuntu-24.04, run: bash compare/linux.sh }
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ${{ matrix.run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: target/compare/*.png
+          if-no-files-found: ignore
